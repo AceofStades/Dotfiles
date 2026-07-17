@@ -1,0 +1,77 @@
+// This configuration is merged with the default vicinae configuration file, which you can obtain by running the `vicinae config default` command.
+// Every item defined in this file takes precedence over the values defined in the default config or any other imported file.
+//
+// You can make manual edits to this file, however you should keep in mind that this file may be written to by vicinae when a configuration change is made through the GUI.
+// When that happens, any custom comments or formatting will be lost.
+//
+// If you want to maintain a configuration file with your own comments and formatting, you should create a separate file and add it to the 'imports' array.
+//
+// Learn more about configuration at https://docs.vicinae.com/config
+
+{
+   "$schema": "https://vicinae.com/schemas/config.json",
+   "pop_to_root_on_close": true,
+   "search_files_in_root": true,
+   "theme": {
+      "dark": {
+         "name": "vicinae-dark",
+         "icon_theme": "Flat-Remix-Cyan-Dark"
+      }
+   },
+   "telemetry": {
+      "system_info": false
+   },
+   "launcher_window": {
+      "opacity": 0.6,
+      "client_side_decorations": {
+         "enabled": true
+      }
+   },
+   "favorites": [],
+   "providers": {
+      "applications": {
+         "preferences": {
+            "defaultAction": "launch",
+            "paths": [
+               "/home/aceofstades/.local/share/applications",
+               "/usr/local/share/applications",
+               "/usr/share/applications"
+            ]
+         },
+         "entrypoints": {
+            "btop": {
+               "alias": "b"
+            },
+            "dev.zed.Zed": {
+               "alias": "z"
+            }
+         }
+      },
+      "clipboard": {
+         "entrypoints": {
+            "history": {
+               "preferences": {
+                  "defaultAction": "copy"
+               }
+            }
+         }
+      },
+      "core": {
+         "entrypoints": {
+            "search-emojis": {
+               "preferences": {
+                  "defaultAction": "copy",
+                  "skinTone": "default"
+               }
+            }
+         }
+      },
+      "files": {
+         "entrypoints": {
+            "search": {
+               "alias": "f"
+            }
+         }
+      }
+   }
+}
