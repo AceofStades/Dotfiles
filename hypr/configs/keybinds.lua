@@ -46,7 +46,7 @@ hl.bind("XF86MonBrightnessUp", hl.dsp.exec_cmd(ipc .. " brightness increase"), {
 
 hl.bind("XF86AudioMute", hl.dsp.exec_cmd(ipc .. " volume muteOutput"), { locked = true })
 hl.bind("XF86AudioMicMute", hl.dsp.exec_cmd(ipc .. " volume muteInput"), { locked = true })
-hl.bind("XF86AudioPause", hl.dsp.exec_cmd(ipc .. " media togglePlay"), { locked = true })
+hl.bind("XF86AudioPause", hl.dsp.exec_cmd(ipc .. " media playPause"), { locked = true })
 hl.bind("XF86AudioPlay", hl.dsp.exec_cmd(ipc .. " media togglePlay"), { locked = true })
 hl.bind("XF86AudioStop", hl.dsp.exec_cmd(ipc .. " media stop"), { locked = true })
 hl.bind("XF86PowerOff", hl.dsp.exec_cmd(ipc .. " sessionMenu toggle"), { locked = true })
@@ -161,7 +161,7 @@ hl.bind("SUPER + SHIFT + bracketright", hl.dsp.window.move({ workspace = "+1" })
 hl.bind("SUPER + CTRL + bracketleft", hl.dsp.exec_raw("movetoworkspacesilent", "-1"))
 hl.bind("SUPER + CTRL + bracketright", hl.dsp.exec_raw("movetoworkspacesilent", "+1"))
 
-hl.bind("SUPER + mouse_down", hl.dsp.focus({ workspace = "e+1" }))
-hl.bind("SUPER + mouse_up", hl.dsp.focus({ workspace = "e-1" }))
+hl.bind("SUPER + mouse_down", hl.dsp.focus({ workspace = "e-1" }))
+hl.bind("SUPER + mouse_up", hl.dsp.focus({ workspace = "e+1" }))
 hl.bind("SUPER + comma", hl.dsp.focus({ workspace = "e+1" }))
 hl.bind("SUPER + M", hl.dsp.focus({ workspace = "e-1" }))
