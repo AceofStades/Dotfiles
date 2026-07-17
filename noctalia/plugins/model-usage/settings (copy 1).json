@@ -1,0 +1,27 @@
+{
+  "providers": {
+    "claude": {
+      "enabled": true,
+      "statsPath": "~/.claude/stats-cache.json",
+      "credentialsPath": "~/.claude/.credentials.json"
+    },
+    "codex": {
+      "enabled": false
+    },
+    "copilot": {
+      "enabled": true
+    },
+    "openrouter": {
+      "enabled": false,
+      "apiKey": ""
+    },
+    "zen": {
+      "enabled": false,
+      "apiKey": ""
+    }
+  },
+  "barDisplayMode": "active",
+  "barCycleIntervalSec": 5,
+  "barMetric": "usage",
+  "refreshIntervalSec": 120
+}
