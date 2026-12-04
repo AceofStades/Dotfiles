@@ -36,10 +36,13 @@ type UplinkManager struct {
 	mu          sync.RWMutex
 	uplinks     map[string]*Uplink
 	ordered     []*Uplink
-	samples     map[string]rxTxSample
-	ewma        map[string]float64
-	sessionUse  map[string]int64
-	activeConns map[string]*atomic.Int64
+	samples          map[string]rxTxSample
+	ewma             map[string]float64
+	ewmaAt           map[string]time.Time
+	lastDataNano     map[string]int64
+	probeFails       map[string]int
+	sessionUse       map[string]int64
+	activeConns      map[string]*atomic.Int64
 	listeners        []chan struct{}
 	syncMu           sync.Mutex
 	ecmpMu           sync.Mutex
@@ -56,6 +59,9 @@ func NewUplinkManager(store *ConfigStore, onChange func()) *UplinkManager {
 		uplinks:       map[string]*Uplink{},
 		samples:       map[string]rxTxSample{},
 		ewma:          map[string]float64{},
+		ewmaAt:        map[string]time.Time{},
+		lastDataNano:  map[string]int64{},
+		probeFails:    map[string]int{},
 		sessionUse:    map[string]int64{},
 		activeConns:   map[string]*atomic.Int64{},
 		healthCheckCh: make(chan struct{}, 1),
@@ -131,8 +137,12 @@ func (m *UplinkManager) RecordBytes(iface string, n int64) {
 		return
 	}
 	daily := m.store.AddUsage(iface, n)
+	nowNs := time.Now().UnixNano()
 	m.mu.Lock()
 	m.sessionUse[iface] += n
+	if m.lastDataNano != nil {
+		m.lastDataNano[iface] = nowNs
+	}
 	u, ok := m.uplinks[iface]
 	if ok {
 		u.SessionBytes = m.sessionUse[iface]
@@ -152,13 +162,20 @@ func (m *UplinkManager) RecordThroughput(iface string, bytesPerSec float64) {
 	if bytesPerSec <= 0 {
 		return
 	}
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	prev := m.ewma[iface]
+	if t, ok := m.ewmaAt[iface]; ok && now.Sub(t) > 10*time.Minute {
+		prev = 0
+	}
 	if prev <= 0 {
 		m.ewma[iface] = bytesPerSec
 	} else {
 		m.ewma[iface] = prev*0.7 + bytesPerSec*0.3
+	}
+	if m.ewmaAt != nil {
+		m.ewmaAt[iface] = now
 	}
 	if u, ok := m.uplinks[iface]; ok {
 		u.EwmaBytesPerSec = m.ewma[iface]
@@ -168,15 +185,39 @@ func (m *UplinkManager) RecordThroughput(iface string, bytesPerSec float64) {
 func (m *UplinkManager) Snapshot() []*Uplink {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	now := time.Now()
 	out := make([]*Uplink, 0, len(m.ordered))
 	for _, u := range m.ordered {
 		cp := *u
+		if t, ok := m.ewmaAt[u.Interface]; ok && !t.IsZero() && now.Sub(t) > 10*time.Minute {
+			cp.EwmaBytesPerSec = 0
+		}
 		if c, ok := m.activeConns[u.Interface]; ok {
 			cp.ActiveConns = c.Load()
 		}
 		out = append(out, &cp)
 	}
 	return out
+}
+
+func shouldPreserveHealthyFamily(prevHealthy, sameAddr, activeTraffic bool, consecutiveFails int) bool {
+	if !prevHealthy || !sameAddr {
+		return false
+	}
+	if activeTraffic {
+		return consecutiveFails < 3
+	}
+	return consecutiveFails < 2
+}
+
+func (m *UplinkManager) isReceivingTrafficLocked(iface string) bool {
+	if u, ok := m.uplinks[iface]; ok && u.RxBytesPerSec >= 16*1024 {
+		return true
+	}
+	if ts, ok := m.lastDataNano[iface]; ok && ts > 0 && time.Since(time.Unix(0, ts)) < 10*time.Second {
+		return true
+	}
+	return false
 }
 
 func (m *UplinkManager) ActiveUplinks() []*Uplink {
@@ -841,7 +882,7 @@ func probeFamilyLight(ctx context.Context, network, localIP string) (ok bool, la
 		return false, 0
 	}
 	dialer := &net.Dialer{
-		Timeout:   2 * time.Second,
+		Timeout:   3500 * time.Millisecond,
 		LocalAddr: &net.TCPAddr{IP: ip},
 	}
 	var endpoints []string
@@ -872,7 +913,7 @@ func probeFamily(ctx context.Context, network, localIP string) (ok bool, publicI
 		return false, "", 0
 	}
 	dialer := &net.Dialer{
-		Timeout:   2 * time.Second,
+		Timeout:   3500 * time.Millisecond,
 		LocalAddr: &net.TCPAddr{IP: ip},
 	}
 	transport := &http.Transport{
@@ -886,7 +927,7 @@ func probeFamily(ctx context.Context, network, localIP string) (ok bool, publicI
 
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   2500 * time.Millisecond,
+		Timeout:   4500 * time.Millisecond,
 	}
 
 	var endpoints []string
@@ -954,9 +995,11 @@ func (m *UplinkManager) Sync(ctx context.Context, forceProbe bool) error {
 
 	m.mu.RLock()
 	prevMap := make(map[string]*Uplink, len(m.uplinks))
+	activeTrafficMap := make(map[string]bool, len(m.uplinks))
 	for k, v := range m.uplinks {
 		cp := *v
 		prevMap[k] = &cp
+		activeTrafficMap[k] = m.isReceivingTrafficLocked(k)
 	}
 	m.mu.RUnlock()
 
@@ -1065,15 +1108,17 @@ func (m *UplinkManager) Sync(ctx context.Context, forceProbe bool) error {
 	}
 
 	// Probe uplinks in parallel if needed
+	probed := make(map[string]bool, len(discovered))
 	var wg sync.WaitGroup
 	for _, u := range discovered {
 		if u.LastProbeAt != 0 && !forceProbe {
 			continue
 		}
+		probed[u.Interface] = true
 		wg.Add(1)
 		go func(up *Uplink) {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			var pwg sync.WaitGroup
 			if up.IPv4 != "" && up.IPv4Gateway != "" {
@@ -1095,6 +1140,66 @@ func (m *UplinkManager) Sync(ctx context.Context, forceProbe bool) error {
 		}(u)
 	}
 	wg.Wait()
+
+	// Apply cellular-resilient hysteresis: don't immediately evict an already-healthy
+	// uplink with unchanged IP/gateway on a single transient probe miss under load.
+	m.mu.Lock()
+	if m.probeFails == nil {
+		m.probeFails = map[string]int{}
+	}
+	present := make(map[string]bool, len(discovered))
+	for _, u := range discovered {
+		present[u.Interface] = true
+		if !probed[u.Interface] {
+			continue
+		}
+		prev := prevMap[u.Interface]
+		activeTraffic := activeTrafficMap[u.Interface]
+
+		if u.IPv4 != "" && u.IPv4Gateway != "" {
+			k4 := u.Interface + "|v4"
+			sameV4 := prev != nil && prev.IPv4 == u.IPv4 && prev.IPv4Gateway == u.IPv4Gateway
+			if u.V4Healthy {
+				m.probeFails[k4] = 0
+			} else if prev != nil && prev.V4Healthy && sameV4 {
+				m.probeFails[k4]++
+				fails := m.probeFails[k4]
+				if shouldPreserveHealthyFamily(true, true, activeTraffic, fails) {
+					u.V4Healthy = true
+					u.V4PublicIP = prev.V4PublicIP
+					u.V4LatencyMs = prev.V4LatencyMs
+					log.Printf("[uplinks] transient v4 probe miss on %s (strike %d; keeping healthy)", u.Interface, fails)
+				}
+			} else {
+				m.probeFails[k4] = 0
+			}
+		}
+		if u.IPv6 != "" && u.IPv6Gateway != "" {
+			k6 := u.Interface + "|v6"
+			sameV6 := prev != nil && prev.IPv6 == u.IPv6 && prev.IPv6Gateway == u.IPv6Gateway
+			if u.V6Healthy {
+				m.probeFails[k6] = 0
+			} else if prev != nil && prev.V6Healthy && sameV6 {
+				m.probeFails[k6]++
+				fails := m.probeFails[k6]
+				if shouldPreserveHealthyFamily(true, true, activeTraffic, fails) {
+					u.V6Healthy = true
+					u.V6PublicIP = prev.V6PublicIP
+					u.V6LatencyMs = prev.V6LatencyMs
+					log.Printf("[uplinks] transient v6 probe miss on %s (strike %d; keeping healthy)", u.Interface, fails)
+				}
+			} else {
+				m.probeFails[k6] = 0
+			}
+		}
+	}
+	for k := range m.probeFails {
+		iface := strings.SplitN(k, "|", 2)[0]
+		if !present[iface] {
+			delete(m.probeFails, k)
+		}
+	}
+	m.mu.Unlock()
 
 	// Deduplicate uplinks that share the exact same upstream WAN/LAN router
 	deduplicateUplinks(discovered, m.store)
@@ -1228,20 +1333,30 @@ func uplinksChanged(prev map[string]*Uplink, next []*Uplink) bool {
 }
 
 // LightweightHealthCheck verifies reachability of currently known uplinks using
-// zero subprocess forks (no nmcli/ip spawns) and lightweight TCP dials when
-// public IPs are already cached. Falls back to full Sync() only if an interface
-// IP changed or reachability flipped.
-func (m *UplinkManager) LightweightHealthCheck(ctx context.Context) {
+// zero subprocess forks (no nmcli/ip spawns) on periodic ticks and lightweight TCP
+// dials when public IPs are already cached. Falls back to full Sync() only if an
+// interface IP changed, a reactive check sees missing policy routes, or reachability
+// flips after hysteresis.
+func (m *UplinkManager) LightweightHealthCheck(ctx context.Context, reactive bool) {
 	snap := m.Snapshot()
 	if len(snap) == 0 {
 		return
 	}
+
+	m.SampleRates()
 
 	for _, u := range snap {
 		cur4, _, cur6, _ := readGlobalAddrs(u.Interface)
 		if cur4 != u.IPv4 || cur6 != u.IPv6 {
 			_ = m.Sync(ctx, true)
 			return
+		}
+		if reactive && len(snap) >= 2 && u.Active && u.PolicyRouted {
+			if (u.V4Healthy && u.IPv4 != "" && u.IPv4Gateway != "" && !hasKernelPolicyRoute(false, u.Interface, u.IPv4, u.IPv4Gateway, u.TableID)) ||
+				(u.V6Healthy && u.IPv6 != "" && u.IPv6Gateway != "" && !hasKernelPolicyRoute(true, u.Interface, u.IPv6Prefix, u.IPv6Gateway, u.TableID)) {
+				_ = m.Sync(ctx, true)
+				return
+			}
 		}
 	}
 
@@ -1260,7 +1375,7 @@ func (m *UplinkManager) LightweightHealthCheck(ctx context.Context) {
 		wg.Add(1)
 		go func(idx int, up *Uplink) {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
 			res := result{iface: up.Interface, v4OK: up.V4Healthy, v4Lat: up.V4LatencyMs, v6OK: up.V6Healthy, v6Lat: up.V6LatencyMs}
 			var pwg sync.WaitGroup
@@ -1286,27 +1401,112 @@ func (m *UplinkManager) LightweightHealthCheck(ctx context.Context) {
 	}
 	wg.Wait()
 
+	type retryTarget struct {
+		iface   string
+		network string
+		localIP string
+	}
+	var retryList []retryTarget
+
 	needFullSync := false
 	nowMs := nowMillis()
 	m.mu.Lock()
+	if m.probeFails == nil {
+		m.probeFails = map[string]int{}
+	}
 	for _, r := range results {
 		u, ok := m.uplinks[r.iface]
 		if !ok {
 			continue
 		}
-		if (r.v4Check && r.v4OK != u.V4Healthy) || (r.v6Check && r.v6OK != u.V6Healthy) {
-			needFullSync = true
-			break
+		activeTraffic := m.isReceivingTrafficLocked(r.iface)
+
+		if r.v4Check {
+			k4 := r.iface + "|v4"
+			if r.v4OK {
+				m.probeFails[k4] = 0
+				if !u.V4Healthy {
+					needFullSync = true
+				} else if r.v4Lat > 0 {
+					u.V4LatencyMs = r.v4Lat
+				}
+			} else if u.V4Healthy {
+				m.probeFails[k4]++
+				fails := m.probeFails[k4]
+				if !shouldPreserveHealthyFamily(true, true, activeTraffic, fails) {
+					needFullSync = true
+				} else if !activeTraffic && fails == 1 && u.IPv4 != "" {
+					retryList = append(retryList, retryTarget{iface: r.iface, network: "tcp4", localIP: u.IPv4})
+				}
+			}
 		}
-		if r.v4Check && r.v4OK && r.v4Lat > 0 {
-			u.V4LatencyMs = r.v4Lat
-		}
-		if r.v6Check && r.v6OK && r.v6Lat > 0 {
-			u.V6LatencyMs = r.v6Lat
+
+		if r.v6Check {
+			k6 := r.iface + "|v6"
+			if r.v6OK {
+				m.probeFails[k6] = 0
+				if !u.V6Healthy {
+					needFullSync = true
+				} else if r.v6Lat > 0 {
+					u.V6LatencyMs = r.v6Lat
+				}
+			} else if u.V6Healthy {
+				m.probeFails[k6]++
+				fails := m.probeFails[k6]
+				if !shouldPreserveHealthyFamily(true, true, activeTraffic, fails) {
+					needFullSync = true
+				} else if !activeTraffic && fails == 1 && u.IPv6 != "" {
+					retryList = append(retryList, retryTarget{iface: r.iface, network: "tcp6", localIP: u.IPv6})
+				}
+			}
 		}
 		u.LastProbeAt = nowMs
 	}
 	m.mu.Unlock()
+
+	if len(retryList) > 0 && !needFullSync {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(1500 * time.Millisecond):
+		}
+		var rwg sync.WaitGroup
+		retryOK := make([]bool, len(retryList))
+		retryLat := make([]float64, len(retryList))
+		for i, rt := range retryList {
+			rwg.Add(1)
+			go func(idx int, tgt retryTarget) {
+				defer rwg.Done()
+				rctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+				defer cancel()
+				retryOK[idx], retryLat[idx] = probeFamilyLight(rctx, tgt.network, tgt.localIP)
+			}(i, rt)
+		}
+		rwg.Wait()
+
+		m.mu.Lock()
+		for i, rt := range retryList {
+			fam := "v4"
+			if rt.network == "tcp6" {
+				fam = "v6"
+			}
+			key := rt.iface + "|" + fam
+			if retryOK[i] {
+				m.probeFails[key] = 0
+				if u, ok := m.uplinks[rt.iface]; ok && retryLat[i] > 0 {
+					if fam == "v6" {
+						u.V6LatencyMs = retryLat[i]
+					} else {
+						u.V4LatencyMs = retryLat[i]
+					}
+				}
+			} else {
+				m.probeFails[key]++
+				needFullSync = true
+			}
+		}
+		m.mu.Unlock()
+	}
 
 	if needFullSync {
 		_ = m.Sync(ctx, true)
@@ -1389,7 +1589,7 @@ func (m *UplinkManager) WatchNM(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-m.healthCheckCh:
-				m.LightweightHealthCheck(ctx)
+				m.LightweightHealthCheck(ctx, true)
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -1412,7 +1612,7 @@ func (m *UplinkManager) WatchNM(ctx context.Context) {
 					}
 				}
 				if needCheck {
-					m.LightweightHealthCheck(ctx)
+					m.LightweightHealthCheck(ctx, false)
 				}
 				timer.Reset(nextInterval())
 			}

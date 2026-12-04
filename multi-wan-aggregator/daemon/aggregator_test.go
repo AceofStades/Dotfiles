@@ -1219,3 +1219,141 @@ func TestTriggerHealthCheckDebounce(t *testing.T) {
 	default:
 	}
 }
+
+func TestOrderUplinksPreventsUnmeasuredAndSkewedStarvation(t *testing.T) {
+	runConcurrentBurst := func(t *testing.T, ewma0, ewma1 float64) (int32, int32) {
+		t.Helper()
+		var saw1, saw2 atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host, _, _ := net.SplitHostPort(r.RemoteAddr)
+			if host == "127.0.0.1" {
+				saw1.Add(1)
+			} else if host == "127.0.0.2" {
+				saw2.Add(1)
+			}
+			time.Sleep(120 * time.Millisecond)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer srv.Close()
+
+		tmp := t.TempDir()
+		store := &ConfigStore{
+			cfgPath:   filepath.Join(tmp, "cfg.json"),
+			usagePath: filepath.Join(tmp, "usage.json"),
+			statePath: filepath.Join(tmp, "state.json"),
+			cfg:       defaultConfig(),
+			usage:     DailyUsage{Date: time.Now().Format("2006-01-02"), Bytes: map[string]int64{}},
+		}
+		store.cfg.HTTPProxyAddr = "127.0.0.1:0"
+		store.cfg.AutoProxyAddr = ""
+		store.cfg.SOCKSStripedAddr = "127.0.0.1:0"
+		store.cfg.SOCKSStickyAddr = "127.0.0.1:0"
+
+		mgr := NewUplinkManager(store, nil)
+		u1 := &Uplink{Interface: "sim0", Label: "SimEth", Kind: KindEthernet, IPv4: "127.0.0.1", V4Healthy: true, Enabled: true, Active: true, EwmaBytesPerSec: ewma0}
+		u2 := &Uplink{Interface: "sim1", Label: "SimWiFi", Kind: KindWiFi, IPv4: "127.0.0.2", V4Healthy: true, Enabled: true, Active: true, EwmaBytesPerSec: ewma1}
+		mgr.uplinks = map[string]*Uplink{"sim0": u1, "sim1": u2}
+		mgr.ordered = []*Uplink{u1, u2}
+
+		limiters := NewLimiterRegistry()
+		dialer := NewMultiDialer(mgr, limiters)
+		dialer.bypassLocal = false
+		proxy := NewProxyServer(mgr, dialer, store, limiters)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := proxy.Start(ctx); err != nil {
+			t.Fatalf("proxy start: %v", err)
+		}
+		defer proxy.Close()
+
+		proxyURL, _ := url.Parse("http://" + proxy.listeners[0].Addr().String())
+		errCh := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			go func() {
+				c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}}
+				resp, err := c.Get(srv.URL)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				errCh <- nil
+			}()
+		}
+		for i := 0; i < 8; i++ {
+			if err := <-errCh; err != nil {
+				t.Fatalf("burst req failed: %v", err)
+			}
+		}
+		return saw1.Load(), saw2.Load()
+	}
+
+	t.Run("unmeasured_second_uplink_not_starved", func(t *testing.T) {
+		c0, c1 := runConcurrentBurst(t, 16*1024*1024, 0)
+		if c0 < 3 || c1 < 3 {
+			t.Fatalf("expected balanced 8-conn burst when sim1 unmeasured, got sim0=%d sim1=%d", c0, c1)
+		}
+	})
+
+	t.Run("extreme_stale_skew_not_starved", func(t *testing.T) {
+		c0, c1 := runConcurrentBurst(t, 20*1024*1024, 260*1024)
+		if c1 < 2 {
+			t.Fatalf("expected sim1 to receive >=2 of 8 conns despite stale skew, got sim0=%d sim1=%d", c0, c1)
+		}
+	})
+
+	t.Run("stale_ewma_expires_in_snapshot", func(t *testing.T) {
+		mgr := NewUplinkManager(NewConfigStore(), nil)
+		u := &Uplink{Interface: "sim0", EwmaBytesPerSec: 16 * 1024 * 1024}
+		mgr.uplinks["sim0"] = u
+		mgr.ordered = []*Uplink{u}
+		mgr.ewma["sim0"] = 16 * 1024 * 1024
+		mgr.ewmaAt["sim0"] = time.Now().Add(-15 * time.Minute)
+		snap := mgr.Snapshot()
+		if len(snap) != 1 || snap[0].EwmaBytesPerSec != 0 {
+			t.Fatalf("expected stale EWMA to expire to 0, got %+v", snap)
+		}
+	})
+
+	t.Run("hermes_bulk_hosts", func(t *testing.T) {
+		for _, h := range []string{"nodejs.org", "cdn.playwright.dev", "astral.sh", "hermes-assets.nousresearch.com", "go.dev"} {
+			if !isBulkDownloadHost(h) {
+				t.Fatalf("expected %s to be bulk download host", h)
+			}
+		}
+		for _, h := range []string{"accounts.google.com", "netbanking.hdfcbank.com"} {
+			if isBulkDownloadHost(h) {
+				t.Fatalf("expected %s to stay sticky", h)
+			}
+		}
+	})
+}
+
+func TestHealthProbeHysteresisUnderTraffic(t *testing.T) {
+	// Active traffic + same addr + previously healthy: preserve on strikes 1 & 2, drop on strike 3.
+	if !shouldPreserveHealthyFamily(true, true, true, 1) {
+		t.Fatalf("expected active traffic strike 1 to preserve")
+	}
+	if !shouldPreserveHealthyFamily(true, true, true, 2) {
+		t.Fatalf("expected active traffic strike 2 to preserve")
+	}
+	if shouldPreserveHealthyFamily(true, true, true, 3) {
+		t.Fatalf("expected active traffic strike 3 to evict")
+	}
+	// Idle + same addr + previously healthy: preserve on strike 1, drop on strike 2.
+	if !shouldPreserveHealthyFamily(true, true, false, 1) {
+		t.Fatalf("expected idle strike 1 to preserve")
+	}
+	if shouldPreserveHealthyFamily(true, true, false, 2) {
+		t.Fatalf("expected idle strike 2 to evict")
+	}
+	// Changed IP/gateway or previously unhealthy: evict immediately.
+	if shouldPreserveHealthyFamily(true, false, true, 1) {
+		t.Fatalf("expected changed addr to evict immediately")
+	}
+	if shouldPreserveHealthyFamily(false, true, true, 1) {
+		t.Fatalf("expected previously unhealthy family not to preserve")
+	}
+}

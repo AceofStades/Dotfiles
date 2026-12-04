@@ -20,10 +20,11 @@ if [[ -r $_neko_pid_file && -r $_neko_state_file ]]; then
   fi
 fi
 
+_neko_cur="${HTTP_PROXY:-${http_proxy:-}}"
 if (( _neko_alive == 1 )); then
   _neko_content=$(< "$_neko_state_file")
   if [[ $_neko_content == *'"enabled":true,"includeWifi":'* ]]; then
-    if [[ -z ${HTTP_PROXY:-} && -z ${http_proxy:-} || ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
+    if [[ -z $_neko_cur || $_neko_cur == "http://127.0.0.1:17421" || $_neko_cur == "http://127.0.0.1:17424" || ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
       if [[ $_neko_content == *'"aggregating":true'* ]]; then
         export HTTP_PROXY="http://127.0.0.1:17421"
         export HTTPS_PROXY="http://127.0.0.1:17421"
@@ -43,13 +44,13 @@ if (( _neko_alive == 1 )); then
       export no_proxy="$NO_PROXY"
       _NEKO_MULTILINK_EXPORTED=1
     fi
-  elif [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
+  elif [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 || $_neko_cur == "http://127.0.0.1:17421" || $_neko_cur == "http://127.0.0.1:17424" ]]; then
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
     _NEKO_MULTILINK_EXPORTED=0
   fi
-elif [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
+elif [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 || $_neko_cur == "http://127.0.0.1:17421" || $_neko_cur == "http://127.0.0.1:17424" ]]; then
   unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
   _NEKO_MULTILINK_EXPORTED=0
 fi
 
-unset _neko_rt _neko_pid_file _neko_state_file _neko_alive _neko_pid _neko_content
+unset _neko_rt _neko_pid_file _neko_state_file _neko_alive _neko_pid _neko_content _neko_cur

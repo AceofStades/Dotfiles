@@ -58,7 +58,11 @@ inject_proxy_and_exec() {
   if (( has_explicit_proxy_or_iface == 1 )) || [[ -z $first_url ]] || is_local_url "$first_url"; then
     exec /usr/bin/curl "$@"
   fi
-  if [[ -n ${HTTP_PROXY:-} || -n ${http_proxy:-} || -n ${ALL_PROXY:-} ]]; then
+  local cur_p="${HTTP_PROXY:-${http_proxy:-}}"
+  if [[ -n $cur_p && $cur_p != "http://127.0.0.1:17421" && $cur_p != "http://127.0.0.1:17424" ]]; then
+    exec /usr/bin/curl "$@"
+  fi
+  if [[ -z $cur_p && -n ${ALL_PROXY:-} ]]; then
     exec /usr/bin/curl "$@"
   fi
   local np="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
@@ -116,6 +120,11 @@ for arg in "$@"; do
           resume_partial=1
         fi
         ;;
+      proto)
+        if [[ ${arg,,} != *https* ]]; then
+          unsafe_for_chunker=1
+        fi
+        ;;
       ignore) ;;
     esac
     skip_next=0
@@ -165,17 +174,28 @@ for arg in "$@"; do
     --continue-at=*)
       unsafe_for_chunker=1
       ;;
-    --connect-timeout | -m | --max-time | --retry | --retry-delay | --retry-max-time | -Y | --speed-limit | -y | --speed-time)
+    --connect-timeout | -m | --max-time | --retry | --retry-delay | --retry-max-time | -Y | --speed-limit | -y | --speed-time | --max-redirs)
       skip_next=1
       next_kind="ignore"
       ;;
-    --connect-timeout=* | --max-time=* | --retry=* | --retry-delay=* | --retry-max-time=* | --speed-limit=* | --speed-time=*)
+    --proto | --proto-redir)
+      skip_next=1
+      next_kind="proto"
+      ;;
+    --proto=* | --proto-redir=*)
+      _pval="${arg#*=}"
+      if [[ ${_pval,,} != *https* ]]; then
+        unsafe_for_chunker=1
+      fi
+      ;;
+    --connect-timeout=* | --max-time=* | --retry=* | --retry-delay=* | --retry-max-time=* | --speed-limit=* | --speed-time=* | --max-redirs=*)
       ;;
     -s | --silent)
       silent=1
       ;;
-    -L | --location | -f | --fail | -S | --show-error | -# | --progress-bar | \
-    --retry-all-errors | --retry-connrefused | --no-progress-meter | --create-dirs | --globoff | -g)
+    -L | --location | --location-trusted | -f | --fail | -S | --show-error | -# | --progress-bar | \
+    --retry-all-errors | --retry-connrefused | --no-progress-meter | --create-dirs | --globoff | -g | \
+    --tlsv1.2 | --tlsv1.3 | --http1.1 | --http2 | --compressed)
       ;;
     -x | --proxy | --noproxy | --interface | --unix-socket)
       has_explicit_proxy_or_iface=1
@@ -264,8 +284,14 @@ if (( ${#headers[@]} > 0 )); then
 fi
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
-if NEKO_CURL_RAW=1 "$SCRIPT_DIR/neko-aggregate" download "${dl_args[@]}"; then
-  exit 0
+if (( silent == 1 )); then
+  if NEKO_CURL_RAW=1 "$SCRIPT_DIR/neko-aggregate" download "${dl_args[@]}" 2>/dev/null; then
+    exit 0
+  fi
+else
+  if NEKO_CURL_RAW=1 "$SCRIPT_DIR/neko-aggregate" download "${dl_args[@]}"; then
+    exit 0
+  fi
 fi
 
-exec /usr/bin/curl "$@"
+inject_proxy_and_exec "$@"

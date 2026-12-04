@@ -4,23 +4,46 @@
 import os
 
 
+_NEKO_HTTP_PROXIES = {"", "http://127.0.0.1:17421", "http://127.0.0.1:17424"}
+_NEKO_PROXY_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+)
+
+
 def _neko_sync_python_proxy():
     if os.environ.get("NEKO_AGGREGATE_NO_PROXY") == "1":
         return
-    if os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"):
+    cur = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or ""
+    if cur not in _NEKO_HTTP_PROXIES:
         return
 
     rt = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "neko")
     pid_path = os.path.join(rt, "aggregate.pid")
     state_path = os.path.join(rt, "aggregate.json")
 
-    with open(pid_path, "r", encoding="utf-8") as pf:
-        pid = int(pf.read().strip())
-    os.kill(pid, 0)
+    enabled = False
+    state = ""
+    try:
+        with open(pid_path, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
+        os.kill(pid, 0)
+        with open(state_path, "r", encoding="utf-8") as sf:
+            state = sf.read()
+        enabled = '"enabled":true,"includeWifi":' in state
+    except Exception:
+        enabled = False
 
-    with open(state_path, "r", encoding="utf-8") as sf:
-        state = sf.read()
-    if '"enabled":true,"includeWifi":' not in state:
+    if not enabled:
+        if cur:
+            for k in _NEKO_PROXY_KEYS:
+                os.environ.pop(k, None)
         return
 
     if '"aggregating":true' in state:
@@ -41,7 +64,7 @@ def _neko_sync_python_proxy():
         ("NO_PROXY", no_p),
         ("no_proxy", no_p),
     ):
-        os.environ.setdefault(k, v)
+        os.environ[k] = v
 
 
 try:

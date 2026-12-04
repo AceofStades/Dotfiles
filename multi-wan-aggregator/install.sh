@@ -191,7 +191,9 @@ EOF
   write_shim_safe "$BIN_DIR/flatpak" "$(cat <<EOF
 #!/bin/bash
 # multi-wan-aggregator-shim
-[[ -n \${HTTP_PROXY:-} || -n \${http_proxy:-} ]] && exec /usr/bin/flatpak "\$@"
+_p="\${HTTP_PROXY:-\${http_proxy:-}}"
+[[ -n \$_p && \$_p != "http://127.0.0.1:17424" ]] && exec /usr/bin/flatpak "\$@"
+unset _p
 source "$BIN_DIR/neko-bash-env" 2>/dev/null || true
 exec /usr/bin/flatpak "\$@"
 EOF
@@ -199,7 +201,9 @@ EOF
   write_shim_safe "$BIN_DIR/git" "$(cat <<EOF
 #!/bin/bash
 # multi-wan-aggregator-shim
-[[ -n \${HTTP_PROXY:-} || -n \${http_proxy:-} ]] && exec /usr/bin/git "\$@"
+_p="\${HTTP_PROXY:-\${http_proxy:-}}"
+[[ -n \$_p && \$_p != "http://127.0.0.1:17424" ]] && exec /usr/bin/git "\$@"
+unset _p
 for _arg in "\$@"; do
   case "\$_arg" in
     -*) continue ;;

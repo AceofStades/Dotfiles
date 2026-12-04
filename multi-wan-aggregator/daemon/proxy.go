@@ -265,7 +265,7 @@ func (p *ProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Request, 
 
 	start := time.Now()
 	n, _ := p.copyAccounted(r.Context(), w, resp.Body, chosen)
-	if chosen != nil && n > 64*1024 {
+	if chosen != nil && n > 512*1024 {
 		if dt := time.Since(start).Seconds(); dt > 0.05 {
 			p.mgr.RecordThroughput(chosen.Interface, float64(n)/dt)
 		}
@@ -440,7 +440,7 @@ func (p *ProxyServer) relay(clientConn, upstream net.Conn, uplink *Uplink, relea
 	}()
 
 	wg.Wait()
-	if uplink != nil && rxTotal.Load() > 128*1024 {
+	if uplink != nil && rxTotal.Load() > 512*1024 {
 		if dt := time.Since(start).Seconds(); dt > 0.1 {
 			p.mgr.RecordThroughput(uplink.Interface, float64(rxTotal.Load())/dt)
 		}

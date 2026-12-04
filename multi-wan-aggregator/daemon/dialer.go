@@ -434,6 +434,10 @@ func isBulkDownloadHost(host string) bool {
 		"huggingface.co", "hf.co", "xethub", "ollama.com", "ollama.ai",
 		"civitai.com", "modelscope", "kaggle.com",
 		"pypi.org", "pythonhosted.org", "npmjs.org", "crates.io", "proxy.golang.org",
+		"nodejs.org", "playwright.dev", "nousresearch.com", "astral.sh",
+		"rust-lang.org", "rustup.rs", "go.dev", "golang.org",
+		"python.org", "anaconda.org", "rubygems.org", "maven.org", "nuget.org", "brew.sh",
+		"pkg.dev", "r2.dev",
 		"docker.io", "docker.com", "ghcr.io", "gcr.io", "quay.io",
 		"steamcontent.com", "steampowered.com", "steamstatic.com", "epicgames.com",
 		"rbxcdn.com", "itch.io", "nexusmods.com", "modrinth.com", "curseforge.com",
@@ -557,39 +561,57 @@ func (d *MultiDialer) orderUplinks(uplinks []*Uplink, host string, sticky bool) 
 		return out
 	}
 
-	// Striped weighted selection: prefer uplinks with higher EWMA throughput relative
-	// to their current active connection count (least-loaded proportional scheduling).
-	// When no throughput has been measured yet, round-robin evenly across all links.
-	hasThroughput := false
-	for _, u := range uplinks {
+	// Striped weighted selection: rotate first so equal-score ties alternate cleanly,
+	// give unmeasured uplinks optimistic exploration weight (mean of measured links)
+	// instead of penalizing them, enforce a 1/6 floor against stale skew, and never
+	// stack multiple connections onto a busy link while another healthy link is idle.
+	idx := int(d.rrCounter.Add(1)-1) % len(uplinks)
+	rotated := make([]*Uplink, 0, len(uplinks))
+	rotated = append(rotated, uplinks[idx:]...)
+	rotated = append(rotated, uplinks[:idx]...)
+
+	var measuredSum, maxMeasured float64
+	measuredCount := 0
+	for _, u := range rotated {
 		if u.EwmaBytesPerSec > 256*1024 {
-			hasThroughput = true
-			break
+			measuredSum += u.EwmaBytesPerSec
+			measuredCount++
+			if u.EwmaBytesPerSec > maxMeasured {
+				maxMeasured = u.EwmaBytesPerSec
+			}
 		}
 	}
 
-	out := append([]*Uplink(nil), uplinks...)
-	if !hasThroughput {
-		idx := int(d.rrCounter.Add(1)-1) % len(out)
-		rotated := make([]*Uplink, 0, len(out))
-		rotated = append(rotated, out[idx:]...)
-		rotated = append(rotated, out[:idx]...)
+	if measuredCount == 0 {
+		sort.SliceStable(rotated, func(i, j int) bool {
+			return rotated[i].ActiveConns < rotated[j].ActiveConns
+		})
 		return rotated
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		wi := out[i].EwmaBytesPerSec
-		if wi < 256*1024 {
-			wi = 1024 * 1024
+	meanMeasured := measuredSum / float64(measuredCount)
+	minWeight := maxMeasured / 6.0
+	if minWeight < 512*1024 {
+		minWeight = 512 * 1024
+	}
+	effWeight := func(u *Uplink) float64 {
+		if u.EwmaBytesPerSec <= 256*1024 {
+			return meanMeasured
 		}
-		wj := out[j].EwmaBytesPerSec
-		if wj < 256*1024 {
-			wj = 1024 * 1024
+		if u.EwmaBytesPerSec < minWeight {
+			return minWeight
 		}
-		ci := float64(out[i].ActiveConns + 1)
-		cj := float64(out[j].ActiveConns + 1)
-		// Higher available bandwidth per slot wins
-		return (wi / ci) > (wj / cj)
+		return u.EwmaBytesPerSec
+	}
+
+	sort.SliceStable(rotated, func(i, j int) bool {
+		// Zero-starvation rule: always fill an idle healthy uplink before stacking.
+		if (rotated[i].ActiveConns == 0) != (rotated[j].ActiveConns == 0) {
+			return rotated[i].ActiveConns == 0
+		}
+		ci := float64(rotated[i].ActiveConns + 1)
+		cj := float64(rotated[j].ActiveConns + 1)
+		return (effWeight(rotated[i]) / ci) > (effWeight(rotated[j]) / cj)
 	})
-	return out
+	return rotated
 }

@@ -8,55 +8,42 @@
 
 set -euo pipefail
 
-SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
-ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+SRC="$ROOT/aggregator/ecmp-helper/neko-ecmp-route.c"
+BIN="$ROOT/aggregator/neko-ecmp-route"
 DEST="/usr/local/libexec/neko-ecmp-route"
 
-find_src() {
-  local cand
-  for cand in \
-    "${NEKO_ECMP_SRC:-}" \
-    "$ROOT/daemon/ecmp-helper/neko-ecmp-route.c" \
-    "$ROOT/aggregator/ecmp-helper/neko-ecmp-route.c" \
-    "$ROOT/share/multi-wan-aggregator/ecmp-helper/neko-ecmp-route.c" \
-    "$HOME/.local/share/multi-wan-aggregator/ecmp-helper/neko-ecmp-route.c"; do
-    if [[ -n $cand && -f $cand ]]; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  done
-  return 1
-}
-
-if ! SRC=$(find_src); then
-  echo "error: could not locate neko-ecmp-route.c" >&2
+if [[ ! -f $SRC ]]; then
+  echo "error: missing $SRC" >&2
   exit 1
 fi
 
-command -v gcc >/dev/null 2>&1 || { echo "error: gcc is required (sudo pacman -S gcc)" >&2; exit 1; }
-command -v setcap >/dev/null 2>&1 || { echo "error: setcap is required (sudo pacman -S libcap)" >&2; exit 1; }
+echo "Building $BIN ..."
+gcc -O2 -Wall -Wextra -Werror -o "$BIN" "$SRC"
 
-TMPBIN=$(mktemp /tmp/neko-ecmp-route-XXXXXX)
-trap 'rm -f "$TMPBIN"' EXIT INT TERM
-
-echo "Building Kernel ECMP helper from $SRC ..."
-gcc -O2 -Wall -Wextra -Werror -o "$TMPBIN" "$SRC"
-
-PRIMARY_GROUP=$(id -gn)
-echo "Installing $DEST with CAP_NET_ADMIN (one-time sudo; persists across all future reboots)..."
+echo "Installing $DEST with CAP_NET_ADMIN (one-time sudo; works automatically across all future reboots)..."
 /usr/bin/sudo /usr/bin/install -d -m 0755 /usr/local/libexec
-/usr/bin/sudo /usr/bin/install -o root -g "$PRIMARY_GROUP" -m 0750 "$TMPBIN" "$DEST"
+/usr/bin/sudo /usr/bin/install -o root -g "$USER" -m 0750 "$BIN" "$DEST"
 /usr/bin/sudo /usr/bin/setcap cap_net_admin=ep "$DEST"
+
+echo "Enabling persistent L4 5-tuple kernel ECMP multipath hash policy (/etc/sysctl.d/90-neko-ecmp.conf)..."
+printf '%s\n' \
+  "# Neko Multi-Link: L4 5-tuple ECMP multipath hashing across active WANs" \
+  "net.ipv4.fib_multipath_hash_policy = 1" \
+  "net.ipv6.fib_multipath_hash_policy = 1" \
+  | /usr/bin/sudo /usr/bin/tee /etc/sysctl.d/90-neko-ecmp.conf >/dev/null
+/usr/bin/sudo /usr/bin/sysctl -q -p /etc/sysctl.d/90-neko-ecmp.conf || true
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active neko-aggregate.service >/dev/null 2>&1; then
   echo "Refreshing neko-aggregate to apply kernel ECMP immediately..."
-  "$SCRIPT_DIR/neko-aggregate" refresh || true
+  "$ROOT/bin/neko-aggregate" refresh || true
 fi
 
 echo
 echo "=== Kernel ECMP Verification ==="
 getcap "$DEST"
+sysctl net.ipv4.fib_multipath_hash_policy net.ipv6.fib_multipath_hash_policy 2>/dev/null || true
 ip -4 rule show | grep -E '15000|20000' || true
-ip -4 route show table 250 2>/dev/null || true
+ip -4 route show table 250 || true
 ip -6 rule show | grep -E '15000|20000' || true
-ip -6 route show table 250 2>/dev/null || true
+ip -6 route show table 250 || true

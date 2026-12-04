@@ -46,10 +46,11 @@ _neko_multilink_sync_env() {
       alive=1
     fi
   fi
+  local _cur="${HTTP_PROXY:-${http_proxy:-}}"
   if (( alive == 1 )); then
     local st=$(< "$sf")
     if [[ $st == *'"enabled":true,"includeWifi":'* ]]; then
-      if [[ -z ${HTTP_PROXY:-} || ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
+      if [[ -z $_cur || $_cur == "http://127.0.0.1:17421" || $_cur == "http://127.0.0.1:17424" || ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
         if [[ $st == *'"aggregating":true'* ]]; then
           export HTTP_PROXY="http://127.0.0.1:17421"
           export HTTPS_PROXY="http://127.0.0.1:17421"
@@ -72,7 +73,7 @@ _neko_multilink_sync_env() {
       return
     fi
   fi
-  if [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
+  if [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 || $_cur == "http://127.0.0.1:17421" || $_cur == "http://127.0.0.1:17424" ]]; then
     unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
     _NEKO_MULTILINK_EXPORTED=0
   fi
