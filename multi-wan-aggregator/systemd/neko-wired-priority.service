@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep Wi-Fi disconnected while Ethernet is active (prevent same-subnet ARP flux)
+After=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/neko-network-wired-priority watch
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

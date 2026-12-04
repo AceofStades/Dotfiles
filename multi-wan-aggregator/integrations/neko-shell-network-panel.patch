@@ -1,0 +1,470 @@
+diff --git a/shell/plugins/panels/network/Panel.qml b/shell/plugins/panels/network/Panel.qml
+index f4ad5ab..28570d0 100644
+--- a/shell/plugins/panels/network/Panel.qml
++++ b/shell/plugins/panels/network/Panel.qml
+@@ -56,6 +56,31 @@ Panel {
+   // Both halves of the connection, as neko-netlegs last timed them; null
+   // while it isn't running
+   property var legs: null
++  // Live multi-link aggregation state written by neko-aggregated
++  property var aggregateState: null
++  readonly property bool multiLinkAvailable: !!aggregateState
++  readonly property bool multiLinkEnabled: !!(aggregateState && aggregateState.enabled)
++  readonly property bool multiLinkIncludeWifi: aggregateState ? (aggregateState.includeWifi !== false) : true
++  readonly property int multiLinkActiveCount: aggregateState ? (aggregateState.activeUplinkCount || 0) : 0
++  readonly property int multiLinkTotalCount: aggregateState ? (aggregateState.totalUplinkCount || 0) : 0
++  readonly property bool multiLinkAggregating: !!(aggregateState && aggregateState.aggregating && multiLinkActiveCount >= 2)
++  readonly property var multiLinkUplinks: aggregateState && aggregateState.uplinks ? aggregateState.uplinks : []
++  readonly property var multiLinkActiveDownloads: {
++    var dls = aggregateState && aggregateState.downloads ? aggregateState.downloads : []
++    var out = []
++    for (var i = 0; i < dls.length; i++) {
++      var st = dls[i] && dls[i].state
++      if (st === "probing" || st === "running" || st === "paused") out.push(dls[i])
++    }
++    return out
++  }
++  readonly property bool showMultiLinkSection: multiLinkAvailable && (multiLinkTotalCount >= 2 || multiLinkActiveDownloads.length > 0)
++  readonly property real effectiveDownloadRate: multiLinkAggregating && aggregateState.combinedRxRate !== undefined
++    ? Number(aggregateState.combinedRxRate || 0)
++    : downloadRate
++  readonly property real effectiveUploadRate: multiLinkAggregating && aggregateState.combinedTxRate !== undefined
++    ? Number(aggregateState.combinedTxRate || 0)
++    : uploadRate
+   property real internetPingLatency: -1
+   property int internetPingPacketLoss: 0
+   readonly property int pingHistoryWindow: 24
+@@ -772,11 +797,68 @@ Panel {
+     controller.hide()
+     cancelPasswordPrompt()
+     var connection = ""
+-    if (info.type === "wifi") connection = info.ssid || "Wi-Fi"
++    if (root.multiLinkAggregating) connection = "Multi-Link (" + root.multiLinkActiveCount + " links)"
++    else if (info.type === "wifi") connection = info.ssid || "Wi-Fi"
+     else if (info.type === "ethernet") connection = "Ethernet"
+     bar.shell.summon("neko.speedtest", connection ? JSON.stringify({ connection: connection }) : "{}")
+   }
+ 
++  function toggleMultiLink() {
++    if (multiLinkActionProc.running) return
++    multiLinkActionProc.command = ["neko-aggregate", "toggle"]
++    multiLinkActionProc.running = true
++  }
++
++  function toggleMultiLinkWifi() {
++    if (multiLinkActionProc.running) return
++    multiLinkActionProc.command = ["neko-aggregate", "wifi", "toggle"]
++    multiLinkActionProc.running = true
++  }
++
++  function toggleMultiLinkUplink(iface) {
++    if (!iface || multiLinkActionProc.running) return
++    multiLinkActionProc.command = ["neko-aggregate", "uplink", iface, "toggle"]
++    multiLinkActionProc.running = true
++  }
++
++  function cancelMultiLinkDownload(jobId) {
++    if (!jobId || multiLinkActionProc.running) return
++    multiLinkActionProc.command = ["neko-aggregate", "cancel", jobId]
++    multiLinkActionProc.running = true
++  }
++
++  function formatEta(seconds) {
++    var sec = Math.max(0, Math.floor(Number(seconds || 0)))
++    if (sec <= 0) return "--"
++    var m = Math.floor(sec / 60)
++    var s = sec % 60
++    if (m >= 60) return Math.floor(m / 60) + "h " + (m % 60) + "m"
++    if (m > 0) return m + "m " + s + "s"
++    return s + "s"
++  }
++
++  function uplinkFamilyBadge(u) {
++    if (!u) return ""
++    if (u.v4Healthy && u.v6Healthy) return "v4+v6"
++    if (u.v6Healthy) return "v6"
++    if (u.v4Healthy) return "v4"
++    return "offline"
++  }
++
++  function uplinkDetailText(u) {
++    if (!u) return ""
++    if (u.active) {
++      var rx = Number(u.rxBytesPerSec || 0)
++      if (rx >= 1024) return formatRate(rx)
++      var daily = Number(u.dailyBytes || 0)
++      return daily > 0 ? formatBytes(daily) + " today" : "Ready"
++    }
++    if (!u.enabled) return "Disabled"
++    if (u.duplicateOf) return "Same WAN"
++    if (u.budgetExceeded) return "Capped"
++    return u.statusReason || "Offline"
++  }
++
+   function dnsCommand(provider) {
+     var command = "neko-dns"
+     if (provider) command += " " + Util.shellQuote(provider)
+@@ -926,7 +1008,10 @@ Panel {
+     ? (root.connectedWifiNetwork.name || "")
+     : ""
+   readonly property bool showSsid: setting("showSsid", true) === true
+-  implicitWidth: button.implicitWidth + (showSsid && ssidLabel !== "" ? ssidText.width + Style.space(8) : 0)
++  readonly property bool showMultiLinkBadge: !button.vertical && root.multiLinkAggregating
++  implicitWidth: button.implicitWidth
++    + (showSsid && ssidLabel !== "" ? ssidText.width + Style.space(8) : 0)
++    + (showMultiLinkBadge ? multiLinkBadge.width + Style.space(6) : 0)
+   implicitHeight: button.implicitHeight
+ 
+   Component.onCompleted: refresh()
+@@ -969,12 +1054,53 @@ Panel {
+     onLoadFailed: root.legs = null
+   }
+ 
++  // neko-aggregated writes live multi-link uplink + download state to runtime dir
++  FileView {
++    id: aggregateFile
++    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/neko/aggregate.json"
++    printErrors: false
++    onLoaded: {
++      try {
++        var state = JSON.parse(text())
++        root.aggregateState = state && Date.now() - (state.updatedAt || 0) < 30000 ? state : null
++      } catch (error) {
++        root.aggregateState = null
++      }
++    }
++    onLoadFailed: root.aggregateState = null
++  }
++
++  Process {
++    id: multiLinkHeartbeatProc
++    command: ["curl", "--noproxy", "*", "-fsS", "--max-time", "1", "-X", "POST", "http://127.0.0.1:17420/api/ui-heartbeat"]
++  }
++
++  Process {
++    id: multiLinkActionProc
++    onExited: aggregateFile.reload()
++  }
++
+   Timer {
+     interval: 1000
+     repeat: true
+     running: root.opened
+     triggeredOnStart: true
+-    onTriggered: legsFile.reload()
++    onTriggered: {
++      legsFile.reload()
++      aggregateFile.reload()
++      if (root.multiLinkAvailable && !multiLinkHeartbeatProc.running) {
++        multiLinkHeartbeatProc.running = true
++      }
++    }
++  }
++
++  // Gentle background check when closed so the bar badge updates when phones are plugged/unplugged
++  Timer {
++    interval: 10000
++    repeat: true
++    running: !root.opened
++    triggeredOnStart: true
++    onTriggered: aggregateFile.reload()
+   }
+ 
+   Timer {
+@@ -1135,7 +1261,8 @@ Panel {
+     activeColor: root.restricted ? NekoColor.urgent : NekoColor.accent
+     dimmed: root.networkOff
+     tooltipText: root.hasCaptivePortal ? "Sign in to this network"
+-      : (root.restricted ? "Limited internet access" : "")
++      : (root.restricted ? "Limited internet access"
++        : (root.multiLinkAggregating ? "Multi-Link: " + root.multiLinkActiveCount + " active links" : ""))
+ 
+     onPressed: function(b) {
+       if (root.opened) root.close()
+@@ -1168,6 +1295,25 @@ Panel {
+     }
+   }
+ 
++  Text {
++    id: multiLinkBadge
++    visible: root.showMultiLinkBadge
++    anchors.left: ssidText.visible ? ssidText.right : button.right
++    anchors.leftMargin: ssidText.visible ? Style.space(6) : -Style.space(2)
++    anchors.verticalCenter: button.verticalCenter
++    text: root.multiLinkActiveCount + "×"
++    color: NekoColor.accent
++    font.family: button.fontFamily
++    font.pixelSize: Math.max(10, Style.bar.fontSize - 1)
++    font.weight: Font.Bold
++
++    MouseArea {
++      anchors.fill: parent
++      cursorShape: Qt.PointingHandCursor
++      onClicked: root.opened ? root.close() : root.open()
++    }
++  }
++
+   // Keyboard-driven popup anchored to the bar widget icon. The shared
+   // KeyboardPanel handles the layer-shell PanelWindow scaffolding
+   // (focus priming on open, screen binding, anchored-to-icon positioning,
+@@ -1501,9 +1647,9 @@ Panel {
+           }
+ 
+           InfoLabel { text: "Receiving" }
+-          DetailValue { text: root.hasTransferStats ? root.formatRate(root.downloadRate) : "--" }
++          DetailValue { text: root.hasTransferStats ? root.formatRate(root.effectiveDownloadRate) : "--" }
+           InfoLabel { text: "Sending" }
+-          DetailValue { text: root.hasTransferStats ? root.formatRate(root.uploadRate) : "--" }
++          DetailValue { text: root.hasTransferStats ? root.formatRate(root.effectiveUploadRate) : "--" }
+ 
+           InfoLabel { text: "Downloaded" }
+           DetailValue { text: root.hasTransferStats ? root.formatBytes(parseFloat(root.info.rx_bytes || "0")) : "--" }
+@@ -1822,6 +1968,248 @@ Panel {
+ 
+       }
+ 
++      // Multi-link bandwidth aggregation across independent uplinks (Ethernet, USB-tethered phones, hotspots).
++      PanelSeparator {
++        visible: root.showMultiLinkSection
++        foreground: root.bar.foreground
++      }
++
++      Column {
++        id: multiLinkSection
++        visible: root.showMultiLinkSection
++        width: parent.width
++        spacing: Style.space(8)
++
++        Item {
++          width: parent.width
++          implicitHeight: Math.max(multiLinkHeader.implicitHeight, multiLinkSwitch.implicitHeight)
++
++          PanelSectionHeader {
++            id: multiLinkHeader
++            text: root.multiLinkAggregating
++              ? "MULTI-LINK · " + root.multiLinkActiveCount + " ACTIVE"
++              : "MULTI-LINK"
++            foreground: root.bar.foreground
++            fontFamily: root.bar.fontFamily
++            anchors.left: parent.left
++            anchors.verticalCenter: parent.verticalCenter
++          }
++
++          ToggleSwitch {
++            id: multiLinkSwitch
++            trackHeight: Math.round(multiLinkHeader.font.pixelSize * 1.2)
++            cursorPad: Style.space(3)
++            anchors.right: parent.right
++            anchors.verticalCenter: multiLinkHeader.verticalCenter
++            anchors.verticalCenterOffset: Math.round(multiLinkHeader.topPadding / 2)
++            checked: root.multiLinkEnabled
++            foreground: root.bar.foreground
++            onToggled: root.toggleMultiLink()
++
++            PanelToolTip {
++              visible: multiLinkSwitch.containsMouse
++              text: root.multiLinkEnabled
++                ? "Pause multi-link aggregation"
++                : "Combine speeds across independent connections"
++              fontFamily: root.bar.fontFamily
++            }
++          }
++        }
++
++        Item {
++          visible: root.wifiStationAvailable && root.multiLinkEnabled
++          width: parent.width
++          implicitHeight: Math.max(wifiMixLabel.implicitHeight, wifiMixSwitch.implicitHeight)
++
++          Text {
++            id: wifiMixLabel
++            textFormat: Text.PlainText
++            text: "Include Wi-Fi in mix (when on a different network)"
++            color: Qt.darker(root.bar.foreground, 1.25)
++            font.family: root.bar.fontFamily
++            font.pixelSize: Style.font.caption
++            anchors.left: parent.left
++            anchors.right: wifiMixSwitch.left
++            anchors.rightMargin: Style.space(8)
++            anchors.verticalCenter: parent.verticalCenter
++            elide: Text.ElideRight
++          }
++
++          ToggleSwitch {
++            id: wifiMixSwitch
++            trackHeight: Math.round(wifiMixLabel.font.pixelSize * 1.35)
++            cursorPad: Style.space(2)
++            anchors.right: parent.right
++            anchors.verticalCenter: parent.verticalCenter
++            checked: root.multiLinkIncludeWifi
++            foreground: root.bar.foreground
++            onToggled: root.toggleMultiLinkWifi()
++
++            PanelToolTip {
++              visible: wifiMixSwitch.containsMouse
++              text: root.multiLinkIncludeWifi
++                ? "Wi-Fi joins multi-link when connected to a separate network/hotspot"
++                : "Exclude Wi-Fi from multi-link pooling"
++              fontFamily: root.bar.fontFamily
++            }
++          }
++        }
++
++        Column {
++          width: parent.width
++          spacing: Style.space(4)
++
++          Repeater {
++            model: root.multiLinkUplinks
++
++            delegate: BorderSurface {
++              id: uplinkCard
++              required property var modelData
++              readonly property bool isActive: !!(modelData && modelData.active)
++              readonly property bool isDuplicate: !!(modelData && modelData.duplicateOf)
++              width: parent.width
++              implicitHeight: uplinkRow.implicitHeight + Style.space(10)
++              color: isActive ? Style.selectedFillFor(root.bar.foreground, NekoColor.accent) : Style.normalFillFor(root.bar.foreground)
++              borderSpec: Border.controlSpec(isActive ? "selected" : "normal", root.bar.foreground, NekoColor.accent)
++              radius: Style.cornerRadius
++
++              MouseArea {
++                anchors.fill: parent
++                cursorShape: Qt.PointingHandCursor
++                enabled: !uplinkCard.isDuplicate
++                onClicked: if (uplinkCard.modelData) root.toggleMultiLinkUplink(uplinkCard.modelData.interface)
++              }
++
++              RowLayout {
++                id: uplinkRow
++                anchors.left: parent.left
++                anchors.right: parent.right
++                anchors.verticalCenter: parent.verticalCenter
++                anchors.leftMargin: Style.space(10)
++                anchors.rightMargin: Style.space(10)
++                spacing: Style.space(8)
++
++                Rectangle {
++                  width: Style.space(7)
++                  height: Style.space(7)
++                  radius: width / 2
++                  color: uplinkCard.isActive ? NekoColor.accent : Qt.darker(root.bar.foreground, 1.8)
++                  Layout.alignment: Qt.AlignVCenter
++                }
++
++                Text {
++                  textFormat: Text.PlainText
++                  text: uplinkCard.modelData ? (uplinkCard.modelData.label || uplinkCard.modelData.interface) : ""
++                  color: root.bar.foreground
++                  opacity: uplinkCard.isActive ? 1.0 : 0.6
++                  font.family: root.bar.fontFamily
++                  font.pixelSize: Style.font.bodySmall
++                  font.weight: uplinkCard.isActive ? Font.Medium : Font.Normal
++                  elide: Text.ElideRight
++                  Layout.fillWidth: true
++                }
++
++                Text {
++                  textFormat: Text.PlainText
++                  text: root.uplinkFamilyBadge(uplinkCard.modelData)
++                  color: Qt.darker(root.bar.foreground, 1.45)
++                  font.family: root.bar.fontFamily
++                  font.pixelSize: Style.font.caption
++                }
++
++                Text {
++                  textFormat: Text.PlainText
++                  text: root.uplinkDetailText(uplinkCard.modelData)
++                  color: uplinkCard.isActive ? NekoColor.accent : Qt.darker(root.bar.foreground, 1.5)
++                  font.family: root.bar.fontFamily
++                  font.pixelSize: Style.font.caption
++                  font.weight: Font.DemiBold
++                }
++              }
++            }
++          }
++        }
++
++        Column {
++          visible: root.multiLinkActiveDownloads.length > 0
++          width: parent.width
++          spacing: Style.space(6)
++
++          Repeater {
++            model: root.multiLinkActiveDownloads
++
++            delegate: BorderSurface {
++              id: dlCard
++              required property var modelData
++              width: parent.width
++              implicitHeight: dlCol.implicitHeight + Style.space(12)
++              color: Style.normalFillFor(root.bar.foreground)
++              borderSpec: Border.controlSpec("normal", root.bar.foreground, NekoColor.accent)
++              radius: Style.cornerRadius
++
++              Column {
++                id: dlCol
++                anchors.left: parent.left
++                anchors.right: parent.right
++                anchors.verticalCenter: parent.verticalCenter
++                anchors.leftMargin: Style.space(10)
++                anchors.rightMargin: Style.space(10)
++                spacing: Style.space(4)
++
++                RowLayout {
++                  width: parent.width
++                  spacing: Style.space(6)
++
++                  Text {
++                    textFormat: Text.PlainText
++                    text: dlCard.modelData ? (dlCard.modelData.filename || dlCard.modelData.url) : ""
++                    color: root.bar.foreground
++                    font.family: root.bar.fontFamily
++                    font.pixelSize: Style.font.bodySmall
++                    font.weight: Font.Medium
++                    elide: Text.ElideRight
++                    Layout.fillWidth: true
++                  }
++
++                  Text {
++                    textFormat: Text.PlainText
++                    text: dlCard.modelData
++                      ? root.formatRate(dlCard.modelData.bytesPerSec || 0) + " · " + root.formatEta(dlCard.modelData.etaSeconds)
++                      : ""
++                    color: NekoColor.accent
++                    font.family: root.bar.fontFamily
++                    font.pixelSize: Style.font.caption
++                    font.weight: Font.DemiBold
++                  }
++
++                  PanelActionButton {
++                    iconText: "󰅖"
++                    tooltipText: "Cancel download"
++                    foreground: root.bar.foreground
++                    fontFamily: root.bar.fontFamily
++                    onClicked: if (dlCard.modelData) root.cancelMultiLinkDownload(dlCard.modelData.id)
++                  }
++                }
++
++                Rectangle {
++                  width: parent.width
++                  height: Style.space(4)
++                  radius: height / 2
++                  color: Util.alpha(root.bar.foreground, 0.16)
++
++                  Rectangle {
++                    width: parent.width * Math.max(0, Math.min(1, Number(dlCard.modelData ? dlCard.modelData.progress : 0)))
++                    height: parent.height
++                    radius: parent.radius
++                    color: NekoColor.accent
++                  }
++                }
++              }
++            }
++          }
++        }
++      }
++
+       // DNS provider selection.
+       PanelSeparator {
+         foreground: root.bar.foreground

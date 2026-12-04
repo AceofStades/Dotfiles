@@ -1,0 +1,474 @@
+#!/bin/bash
+
+# neko:summary=Aggregate multiple network connections for faster downloads and load-balanced traffic
+# neko:group=network
+# neko:name=aggregate
+# neko:args=[status|on|off|toggle|wifi|download|stream|run|speedtest|watch|uplink|limit|budget|downloads|pause|resume|cancel|refresh|xfer|daemon]
+# neko:examples=neko-aggregate status | neko-aggregate wifi on | neko-aggregate download https://example.com/file.iso | neko-aggregate speedtest
+
+set -euo pipefail
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+resolve_daemon_bin() {
+  local cand
+  for cand in \
+    "${NEKO_AGGREGATED_BIN:-}" \
+    "$SCRIPT_DIR/neko-aggregated" \
+    "$ROOT/daemon/neko-aggregated" \
+    "$ROOT/aggregator/neko-aggregated" \
+    "$HOME/.local/bin/neko-aggregated"; do
+    if [[ -n $cand && -x $cand ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  command -v neko-aggregated 2>/dev/null || printf '%s\n' "$HOME/.local/bin/neko-aggregated"
+}
+DAEMON_BIN=$(resolve_daemon_bin)
+API_BASE="${NEKO_AGGREGATE_API:-http://127.0.0.1:17420}"
+
+ensure_daemon() {
+  if curl --noproxy '*' -fsS --max-time 1 "$API_BASE/api/status" >/dev/null 2>&1; then
+    return 0
+  fi
+  if systemctl --user is-enabled neko-aggregate.service >/dev/null 2>&1; then
+    systemctl --user start neko-aggregate.service >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if curl --noproxy '*' -fsS --max-time 1 "$API_BASE/api/status" >/dev/null 2>&1; then
+        return 0
+      fi
+      sleep 0.3
+    done
+  fi
+  echo "neko-aggregate: daemon is not running (start with: systemctl --user start neko-aggregate.service)" >&2
+  return 1
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  daemon)
+    if [[ ! -x $DAEMON_BIN ]]; then
+      echo "neko-aggregate: binary missing at $DAEMON_BIN" >&2
+      exit 1
+    fi
+    exec "$DAEMON_BIN"
+    ;;
+
+  run)
+    ensure_daemon
+    sticky=0
+    if [[ ${1:-} == "--sticky" ]]; then
+      sticky=1
+      shift
+    fi
+    if (( $# == 0 )); then
+      echo "Usage: neko-aggregate run [--sticky] <command> [args...]" >&2
+      exit 2
+    fi
+    if (( sticky == 1 )); then
+      exec env \
+        ALL_PROXY="socks5h://127.0.0.1:17423" \
+        all_proxy="socks5h://127.0.0.1:17423" \
+        HTTP_PROXY="socks5h://127.0.0.1:17423" \
+        http_proxy="socks5h://127.0.0.1:17423" \
+        HTTPS_PROXY="socks5h://127.0.0.1:17423" \
+        https_proxy="socks5h://127.0.0.1:17423" \
+        NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8" \
+        no_proxy="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8" \
+        "$@"
+    else
+      exec env \
+        ALL_PROXY="socks5h://127.0.0.1:17422" \
+        all_proxy="socks5h://127.0.0.1:17422" \
+        HTTP_PROXY="http://127.0.0.1:17421" \
+        http_proxy="http://127.0.0.1:17421" \
+        HTTPS_PROXY="http://127.0.0.1:17421" \
+        https_proxy="http://127.0.0.1:17421" \
+        NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8" \
+        no_proxy="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8" \
+        "$@"
+    fi
+    ;;
+
+  xfer)
+    # Drop-in pacman XferCommand helper: neko-aggregate xfer <url> <output>
+    url="${1:-}"
+    out="${2:-}"
+    if [[ -z $url || -z $out ]]; then
+      echo "Usage: neko-aggregate xfer <url> <output>" >&2
+      exit 2
+    fi
+    if curl --noproxy '*' -fL -# --get --data-urlencode "url=$url" "$API_BASE/api/stream" -o "$out"; then
+      exit 0
+    else
+      rc=$?
+      if (( rc == 7 )); then
+        exec curl -fL -C - -o "$out" "$url"
+      fi
+      exit "$rc"
+    fi
+    ;;
+
+  stream)
+    url="${1:-}"
+    if [[ -z $url ]]; then
+      echo "Usage: neko-aggregate stream <url>" >&2
+      exit 2
+    fi
+    ensure_daemon
+    exec curl --noproxy '*' -fsSL --get --data-urlencode "url=$url" "$API_BASE/api/stream"
+    ;;
+
+  *)
+    ensure_daemon
+    exec python3 - "$API_BASE" "$cmd" "$@" <<'PYEOF'
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = sys.argv[1]
+CMD = sys.argv[2]
+ARGS = sys.argv[3:]
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def api_req(path, method="GET", body=None, timeout=15):
+    data = None
+    headers = {}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
+    try:
+        with OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            msg = json.loads(raw).get("error", raw)
+        except Exception:
+            msg = raw
+        sys.stderr.write(f"error ({e.code}): {msg}\n")
+        sys.exit(1)
+    except Exception as e:
+        sys.stderr.write(f"error: {e}\n")
+        sys.exit(1)
+
+
+def fmt_bytes(b):
+    b = float(b or 0)
+    if b >= 1024**3:
+        return f"{b / 1024**3:.2f} GB"
+    if b >= 1024**2:
+        return f"{b / 1024**2:.1f} MB"
+    if b >= 1024:
+        return f"{b / 1024:.1f} KB"
+    return f"{int(b)} B"
+
+
+def fmt_rate(bps):
+    return fmt_bytes(bps) + "/s"
+
+
+def fmt_eta(sec):
+    sec = int(sec or 0)
+    if sec <= 0:
+        return "--"
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def print_status(st, show_header=True):
+    enabled = st.get("enabled", False)
+    inc_wifi = st.get("includeWifi", True)
+    active = st.get("activeUplinkCount", 0)
+    aggregating = st.get("aggregating", False)
+    state_str = "AGGREGATING" if aggregating else ("ENABLED (1 link)" if enabled and active == 1 else ("ENABLED (no links)" if enabled else "PAUSED"))
+    if show_header:
+        print(f"Neko Multi-Link: {state_str} | Active Links: {active}/{st.get('totalUplinkCount', 0)} | Wi-Fi Mix: {'ON' if inc_wifi else 'OFF'} | Combined: ↓ {fmt_rate(st.get('combinedRxRate', 0))}  ↑ {fmt_rate(st.get('combinedTxRate', 0))}")
+        print(f"Proxies: HTTP={st.get('httpProxyAddr')}  AUTO={st.get('autoProxyAddr')}  SOCKS5={st.get('socksStripedAddr')}/{st.get('socksStickyAddr')}")
+        print()
+    uplinks = st.get("uplinks") or []
+    if not uplinks:
+        print("  No physical network uplinks detected.")
+    else:
+        print(f"  {'LINK':<20} {'IFACE':<16} {'STATE':<10} {'FAMILY':<6} {'LIVE RX':<11} {'TODAY':<9} {'LIMIT/CAP':<14} {'DETAILS'}")
+        for u in uplinks:
+            v4 = u.get("v4Healthy", False)
+            v6 = u.get("v6Healthy", False)
+            fam = "v4+v6" if (v4 and v6) else ("v6" if v6 else ("v4" if v4 else "down"))
+            if u.get("active"):
+                ust = "ACTIVE"
+            elif not u.get("enabled"):
+                ust = "DISABLED"
+            elif u.get("duplicateOf"):
+                ust = "DUPLICATE"
+            elif u.get("budgetExceeded"):
+                ust = "CAPPED"
+            else:
+                ust = "INACTIVE"
+            lim_parts = []
+            if u.get("speedLimitMBps", 0) > 0:
+                lim_parts.append(f"{u['speedLimitMBps']:.1f}MB/s")
+            if u.get("dailyBudgetGB", 0) > 0:
+                lim_parts.append(f"{u['dailyBudgetGB']:.1f}GB")
+            lim_str = "/".join(lim_parts) if lim_parts else "unlimited"
+            detail = u.get("statusReason") or ""
+            if not detail:
+                lat = u.get("v4LatencyMs") or u.get("v6LatencyMs") or 0
+                pub = u.get("v4PublicIp") or u.get("v6PublicIp") or ""
+                if len(pub) > 22:
+                    pub = pub[:20] + "…"
+                detail = f"{pub} ({lat:.0f}ms)" if lat > 0 else pub
+            label = (u.get("label") or u.get("interface"))[:19]
+            print(f"  {label:<20} {u['interface']:<16} {ust:<10} {fam:<6} {fmt_rate(u.get('rxBytesPerSec', 0)):<11} {fmt_bytes(u.get('dailyBytes', 0)):<9} {lim_str:<14} {detail}")
+
+    dls = st.get("downloads") or []
+    active_dls = [d for d in dls if d.get("state") in ("probing", "running", "paused")]
+    if active_dls:
+        print("\nActive Downloads:")
+        for d in active_dls:
+            pct = d.get("progress", 0) * 100
+            links = ", ".join(f"{x['label']} {fmt_rate(x.get('bytesPerSec', 0))}" for x in (d.get("uplinks") or []))
+            print(f"  [{d['id']}] {d.get('filename') or d['url']}  {pct:5.1f}%  {fmt_bytes(d.get('downloadedBytes'))}/{fmt_bytes(d.get('totalBytes'))}  {fmt_rate(d.get('bytesPerSec'))}  ETA {fmt_eta(d.get('etaSeconds'))}  ({d['state']})")
+            if links:
+                print(f"           Links: {links}")
+
+
+if CMD == "status":
+    st = api_req("/api/status")
+    if "--json" in ARGS:
+        print(json.dumps(st, indent=2))
+    else:
+        print_status(st)
+
+elif CMD in ("on", "enable"):
+    res = api_req("/api/toggle", "POST", {"enabled": True})
+    print("Multi-Link aggregation enabled.")
+    print_status(res["status"])
+
+elif CMD in ("off", "disable"):
+    res = api_req("/api/toggle", "POST", {"enabled": False})
+    print("Multi-Link aggregation paused.")
+    print_status(res["status"])
+
+elif CMD == "toggle":
+    res = api_req("/api/toggle", "POST", {})
+    print("Multi-Link aggregation:", "ENABLED" if res.get("enabled") else "PAUSED")
+
+elif CMD == "wifi":
+    mode = (ARGS[0].lower() if ARGS else "toggle")
+    payload = {}
+    if mode in ("on", "enable", "true", "include"):
+        payload["includeWifi"] = True
+    elif mode in ("off", "disable", "false", "exclude"):
+        payload["includeWifi"] = False
+    elif mode == "toggle":
+        pass
+    elif mode == "status":
+        st = api_req("/api/status")
+        print("Include Wi-Fi in Multi-Link:", "ON" if st.get("includeWifi", True) else "OFF")
+        sys.exit(0)
+    else:
+        sys.stderr.write("Usage: neko-aggregate wifi [on|off|toggle|status]\n")
+        sys.exit(2)
+    res = api_req("/api/wifi", "POST", payload)
+    print("Include Wi-Fi in Multi-Link:", "ON" if res.get("includeWifi") else "OFF")
+    print_status(res["status"])
+
+elif CMD == "refresh":
+    st = api_req("/api/refresh", "POST", {}, timeout=20)
+    print_status(st)
+
+elif CMD == "uplink":
+    if len(ARGS) < 2:
+        sys.stderr.write("Usage: neko-aggregate uplink <iface> <on|off|toggle>\n")
+        sys.exit(2)
+    iface, mode = ARGS[0], ARGS[1].lower()
+    payload = {"interface": iface}
+    if mode in ("on", "enable", "true"):
+        payload["enabled"] = True
+    elif mode in ("off", "disable", "false"):
+        payload["enabled"] = False
+    elif mode == "toggle":
+        payload["toggle"] = True
+    else:
+        sys.stderr.write("Expected on, off, or toggle\n")
+        sys.exit(2)
+    st = api_req("/api/uplink", "POST", payload)
+    print_status(st)
+
+elif CMD == "limit":
+    if len(ARGS) < 2:
+        sys.stderr.write("Usage: neko-aggregate limit <iface> <MB_per_sec|0>\n")
+        sys.exit(2)
+    st = api_req("/api/uplink", "POST", {"interface": ARGS[0], "speedLimitMBps": float(ARGS[1])})
+    print_status(st)
+
+elif CMD == "budget":
+    if len(ARGS) < 2:
+        sys.stderr.write("Usage: neko-aggregate budget <iface> <GB_per_day|0>\n")
+        sys.exit(2)
+    st = api_req("/api/uplink", "POST", {"interface": ARGS[0], "dailyBudgetGB": float(ARGS[1])})
+    print_status(st)
+
+elif CMD == "downloads":
+    dls = api_req("/api/downloads")
+    if "--json" in ARGS:
+        print(json.dumps(dls, indent=2))
+    elif not dls:
+        print("No downloads recorded.")
+    else:
+        for d in dls:
+            pct = d.get("progress", 0) * 100
+            print(f"[{d['id']}] {d['state']:<9} {pct:5.1f}%  {fmt_bytes(d.get('downloadedBytes')):>9}/{fmt_bytes(d.get('totalBytes')):<9}  avg {fmt_rate(d.get('avgBytesPerSec')):<11}  {d.get('outputPath') or d['url']}")
+
+elif CMD in ("pause", "cancel"):
+    if not ARGS:
+        sys.stderr.write(f"Usage: neko-aggregate {CMD} <id>\n")
+        sys.exit(2)
+    api_req(f"/api/downloads/{ARGS[0]}/{CMD}", "POST", {})
+    print(f"Download {ARGS[0]} {CMD}d.")
+
+elif CMD == "resume":
+    if not ARGS:
+        sys.stderr.write("Usage: neko-aggregate resume <id>\n")
+        sys.exit(2)
+    res = api_req(f"/api/downloads/{ARGS[0]}/resume", "POST", {})
+    print(f"Resumed as job {res['id']}.")
+
+elif CMD == "speedtest":
+    print("Running multi-link speedtest (benchmarking each uplink individually, then all combined)...")
+    res = api_req("/api/speedtest", "POST", {}, timeout=120)
+    if "--json" in ARGS:
+        print(json.dumps(res, indent=2))
+        sys.exit(0)
+    print()
+    print(f"  {'UPLINK':<22} {'IFACE':<16} {'FAMILY':<7} {'SPEED':>12}  {'DATA':>10}")
+    for r in res.get("perUplink") or []:
+        err = f"  ({r['error']})" if r.get("error") else ""
+        print(f"  {r['label']:<22} {r['interface']:<16} {r['family']:<7} {r['mbps']:>8.1f} Mbps  {fmt_bytes(r['bytes']):>10}{err}")
+    print("  " + "-" * 72)
+    print(f"  {'SUM OF INDIVIDUAL':<47} {res.get('sumSingleMbps', 0):>8.1f} Mbps")
+    print(f"  {'COMBINED AGGREGATED':<47} {res.get('combinedMbps', 0):>8.1f} Mbps  ({res.get('efficiencyPct', 0):.0f}% scaling)")
+
+elif CMD == "watch":
+    try:
+        while True:
+            api_req("/api/ui-heartbeat", "POST", {})
+            st = api_req("/api/status")
+            sys.stdout.write("\033[2J\033[H")
+            print_status(st)
+            print("\nPress Ctrl+C to exit.")
+            sys.stdout.flush()
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print()
+
+elif CMD == "download":
+    url = ""
+    output = ""
+    headers = {}
+    uplinks = []
+    no_wait = False
+    quiet = False
+    i = 0
+    while i < len(ARGS):
+        a = ARGS[i]
+        if a in ("-o", "--output") and i + 1 < len(ARGS):
+            output = os.path.abspath(os.path.expanduser(ARGS[i + 1]))
+            i += 2
+        elif a in ("-H", "--header") and i + 1 < len(ARGS):
+            if ":" in ARGS[i + 1]:
+                k, v = ARGS[i + 1].split(":", 1)
+                headers[k.strip()] = v.strip()
+            i += 2
+        elif a == "--uplink" and i + 1 < len(ARGS):
+            uplinks.append(ARGS[i + 1])
+            i += 2
+        elif a == "--no-wait":
+            no_wait = True
+            i += 1
+        elif a in ("-q", "--quiet"):
+            quiet = True
+            i += 1
+        elif not a.startswith("-") and not url:
+            url = a
+            i += 1
+        else:
+            sys.stderr.write(f"Unknown argument: {a}\n")
+            sys.exit(2)
+
+    if not url:
+        sys.stderr.write("Usage: neko-aggregate download <url> [-o path] [-H 'Key: Value'] [--uplink iface] [--no-wait]\n")
+        sys.exit(2)
+
+    payload = {"url": url}
+    if output:
+        payload["output"] = output
+    if headers:
+        payload["headers"] = headers
+    if uplinks:
+        payload["uplinks"] = uplinks
+
+    job = api_req("/api/downloads", "POST", payload)
+    jid = job["id"]
+    if no_wait:
+        print(f"Queued download [{jid}]")
+        sys.exit(0)
+
+    is_tty = sys.stdout.isatty() and not quiet
+    try:
+        while True:
+            cur = api_req(f"/api/downloads/{jid}")
+            state = cur.get("state")
+            if is_tty:
+                pct = cur.get("progress", 0) * 100
+                filled = int(pct / 5)
+                bar = "█" * filled + "░" * (20 - filled)
+                parts = [f"{u['label']} {fmt_rate(u.get('bytesPerSec', 0))}" for u in (cur.get("uplinks") or [])]
+                link_str = " + ".join(parts) if parts else "probing…"
+                line = f"\r{pct:5.1f}% [{bar}] {fmt_bytes(cur.get('downloadedBytes'))}/{fmt_bytes(cur.get('totalBytes'))} @ {fmt_rate(cur.get('bytesPerSec'))} | {link_str} | ETA {fmt_eta(cur.get('etaSeconds'))}"
+                sys.stdout.write(line[:140].ljust(140))
+                sys.stdout.flush()
+            if state == "completed":
+                if is_tty:
+                    print()
+                if not quiet:
+                    parts = [f"{u['label']} {fmt_bytes(u.get('bytes'))}" for u in (cur.get("uplinks") or []) if u.get("bytes", 0) > 0]
+                    breakdown = f"  [{', '.join(parts)}]" if parts else ""
+                    print(f"Saved: {cur.get('outputPath')} ({fmt_bytes(cur.get('totalBytes'))} @ {fmt_rate(cur.get('avgBytesPerSec'))} avg){breakdown}")
+                sys.exit(0)
+            if state in ("failed", "cancelled", "paused"):
+                if is_tty:
+                    print()
+                sys.stderr.write(f"Download {state}: {cur.get('error', '')}\n")
+                sys.exit(1)
+            time.sleep(0.35)
+    except KeyboardInterrupt:
+        api_req(f"/api/downloads/{jid}/pause", "POST", {})
+        if is_tty:
+            print()
+        print(f"Paused download [{jid}] — resume anytime with: neko-aggregate resume {jid}")
+        sys.exit(130)
+
+else:
+    sys.stderr.write("Usage: neko-aggregate [status|on|off|toggle|wifi|download|stream|run|speedtest|watch|uplink|limit|budget|downloads|pause|resume|cancel|refresh|xfer|daemon]\n")
+    sys.exit(2)
+PYEOF
+    ;;
+esac

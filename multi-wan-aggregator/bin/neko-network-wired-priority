@@ -1,0 +1,202 @@
+#!/bin/bash
+
+# neko:summary=Prevent same-subnet Wi-Fi/Ethernet ARP flux while allowing independent multi-link uplinks
+# neko:group=network
+# neko:args=[sync|watch|status]
+# neko:examples=neko-network-wired-priority status | neko-network-wired-priority sync
+
+# Prevents dual-homing Ethernet and Wi-Fi on the same LAN subnet (which triggers
+# Linux IPv4 ARP flux, intermittent IPv4 packet loss, and NetworkManager's
+# +20000 connectivity-check route flapping every 5 minutes), while preserving
+# independent uplinks (USB-tethered phones, separate Wi-Fi hotspots) so they
+# can stay active simultaneously for multi-link aggregation.
+
+set -u
+
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/neko"
+PAUSED_FLAG="$STATE_DIR/wired-priority-wifi-paused"
+LOCK_FILE="$STATE_DIR/wired-priority.lock"
+
+mkdir -p "$STATE_DIR"
+
+log_msg() {
+  logger -t neko-wired-priority "$*" 2>/dev/null || true
+}
+
+is_usb_tether() {
+  local dev=$1
+  local driver_path driver
+  driver_path=$(readlink -f "/sys/class/net/$dev/device/driver" 2>/dev/null || true)
+  driver=${driver_path##*/}
+  case "$driver" in
+    rndis_host | cdc_ether | cdc_ncm | cdc_mbim | ipheth | qmi_wwan | cdc_subset)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+device_ipv4_subnet() {
+  local dev=$1
+  ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4; exit}'
+}
+
+device_ipv6_prefix() {
+  local dev=$1
+  ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4; exit}'
+}
+
+subnet_prefix() {
+  local cidr=$1
+  [[ -n $cidr ]] || return 1
+  python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$cidr" 2>/dev/null
+}
+
+interfaces_share_lan() {
+  local dev_a=$1
+  local dev_b=$2
+  local net_a net_b gw_a gw_b
+
+  net_a=$(subnet_prefix "$(device_ipv4_subnet "$dev_a")" || true)
+  net_b=$(subnet_prefix "$(device_ipv4_subnet "$dev_b")" || true)
+  if [[ -n $net_a && -n $net_b && $net_a == "$net_b" ]]; then
+    return 0
+  fi
+
+  net_a=$(subnet_prefix "$(device_ipv6_prefix "$dev_a")" || true)
+  net_b=$(subnet_prefix "$(device_ipv6_prefix "$dev_b")" || true)
+  if [[ -n $net_a && -n $net_b && $net_a == "$net_b" ]]; then
+    return 0
+  fi
+
+  gw_a=$(nmcli -g IP4.GATEWAY dev show "$dev_a" 2>/dev/null | head -n 1)
+  gw_b=$(nmcli -g IP4.GATEWAY dev show "$dev_b" 2>/dev/null | head -n 1)
+  if [[ -n $gw_a && $gw_a != "--" && $gw_a == "$gw_b" ]]; then
+    return 0
+  fi
+
+  return 1
+}
+
+sync_policy() {
+  (
+    flock -w 3 9 || exit 0
+
+    local wired_connected=() lan_wired_connected=() lan_wired_connecting=0
+    local wifi_devs=() wifi_connected=() wifi_disconnected=()
+    local dev dtype state
+
+    while IFS=: read -r dev dtype state; do
+      [[ -n $dev ]] || continue
+      if [[ $dtype == "ethernet" ]]; then
+        if [[ $state == "connected" ]]; then
+          wired_connected+=("$dev")
+          if ! is_usb_tether "$dev"; then
+            lan_wired_connected+=("$dev")
+          fi
+        elif [[ $state == connecting* ]]; then
+          if ! is_usb_tether "$dev"; then
+            lan_wired_connecting=1
+          fi
+        fi
+      elif [[ $dtype == "wifi" ]]; then
+        wifi_devs+=("$dev")
+        if [[ $state == "connected" ]]; then
+          wifi_connected+=("$dev")
+        elif [[ $state == "disconnected" ]]; then
+          wifi_disconnected+=("$dev")
+        fi
+      fi
+    done < <(nmcli -t -f DEVICE,TYPE,STATE dev status 2>/dev/null)
+
+    (( ${#wifi_devs[@]} > 0 )) || exit 0
+
+    # Only disconnect Wi-Fi when it actually shares a LAN subnet/gateway with an
+    # active wired interface. Independent Wi-Fi networks (e.g. a phone hotspot
+    # alongside home Ethernet) or home Wi-Fi alongside USB-tethered phones remain
+    # connected so multi-link aggregation can pool them.
+    local eth wdev paused_by=""
+    for wdev in "${wifi_connected[@]}"; do
+      for eth in "${wired_connected[@]}"; do
+        if interfaces_share_lan "$eth" "$wdev"; then
+          paused_by="$eth"
+          printf '%s\n' "$eth" >"$PAUSED_FLAG"
+          log_msg "Wi-Fi $wdev shares LAN with $eth; disconnecting $wdev to avoid same-subnet ARP flux"
+          nmcli device disconnect "$wdev" >/dev/null 2>&1 || true
+          notify-send -a "Neko Multi-Link" "Wi-Fi Paused" "Wi-Fi shares the same router as Ethernet. Connect a different Wi-Fi/hotspot to aggregate speeds." 2>/dev/null || true
+          break
+        fi
+      done
+    done
+
+    if [[ -n $paused_by ]]; then
+      exit 0
+    fi
+
+    # If Wi-Fi was previously paused because of a LAN Ethernet device and that
+    # LAN Ethernet device is now gone (not mid-DHCP), reconnect Wi-Fi cleanly.
+    if [[ -f $PAUSED_FLAG ]]; then
+      local owner owner_active=0
+      owner=$(cat "$PAUSED_FLAG" 2>/dev/null || true)
+      if [[ -n $owner ]]; then
+        for eth in "${wired_connected[@]}"; do
+          if [[ $eth == "$owner" ]]; then
+            owner_active=1
+            break
+          fi
+        done
+      elif (( ${#lan_wired_connected[@]} > 0 )); then
+        owner_active=1
+      fi
+
+      if (( owner_active == 0 && lan_wired_connecting == 0 )); then
+        local wifi_radio
+        wifi_radio=$(nmcli radio wifi 2>/dev/null | head -n 1)
+        if [[ $wifi_radio == "enabled" ]]; then
+          for wdev in "${wifi_disconnected[@]}"; do
+            log_msg "Wired LAN disconnected; automatically reconnecting Wi-Fi $wdev"
+            nmcli device connect "$wdev" >/dev/null 2>&1 || true
+          done
+        fi
+        rm -f "$PAUSED_FLAG"
+      fi
+    fi
+  ) 9>"$LOCK_FILE"
+}
+
+status_policy() {
+  nmcli -f DEVICE,TYPE,STATE,CONNECTION dev status 2>/dev/null
+  if [[ -f $PAUSED_FLAG ]]; then
+    local owner
+    owner=$(cat "$PAUSED_FLAG" 2>/dev/null || true)
+    echo "Wired-priority state: Wi-Fi paused while ${owner:-wired LAN} shares subnet ($PAUSED_FLAG)"
+  else
+    echo "Wired-priority state: idle (Wi-Fi free; independent uplinks coexist)"
+  fi
+}
+
+watch_policy() {
+  sync_policy
+  # Event-driven loop: wakes only on NetworkManager D-Bus events (0% idle CPU)
+  while true; do
+    while IFS= read -r line; do
+      case "$line" in
+        *": connected"* | *": disconnected"* | *": unavailable"* | *": connecting"* | *"Connectivity is now"* | *"NetworkManager is running"*)
+          sync_policy
+          ;;
+      esac
+    done < <(setpriv --pdeathsig TERM nmcli monitor 2>/dev/null)
+    sleep 2
+    sync_policy
+  done
+}
+
+case "${1:-status}" in
+  sync)   sync_policy ;;
+  watch)  watch_policy ;;
+  status) status_policy ;;
+  *)
+    echo "Usage: neko-network-wired-priority [sync|watch|status]" >&2
+    exit 1
+    ;;
+esac

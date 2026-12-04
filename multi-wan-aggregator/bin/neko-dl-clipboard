@@ -1,0 +1,23 @@
+#!/bin/bash
+
+# neko:summary=Download the URL currently in the Wayland clipboard using multi-link aggregation
+# neko:group=network
+# neko:name=dl-clipboard
+# neko:args=[--wait]
+# neko:examples=neko-dl-clipboard
+
+set -euo pipefail
+
+url=$(wl-paste --no-newline 2>/dev/null | tr -d '\r\n' || true)
+if [[ ! $url =~ ^https?:// ]]; then
+  notify-send -a "Neko Multi-Link" "Clipboard Download" "No http(s) URL found in clipboard." 2>/dev/null || true
+  echo "neko-dl-clipboard: clipboard does not contain an http(s) URL" >&2
+  exit 1
+fi
+
+notify-send -a "Neko Multi-Link" -i folder-download "Download Queued" "$url" 2>/dev/null || true
+if [[ ${1:-} == "--wait" ]]; then
+  exec "$(dirname "$(readlink -f "$0")")/neko-aggregate" download "$url"
+else
+  exec "$(dirname "$(readlink -f "$0")")/neko-aggregate" download "$url" --no-wait
+fi

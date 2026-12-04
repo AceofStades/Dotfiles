@@ -1,0 +1,9 @@
+#!/bin/bash
+
+# neko:summary=Download a URL aggregated across all active network connections
+# neko:group=network
+# neko:name=dl
+# neko:args=<url> [-o path] [-H "Header: Value"]
+# neko:examples=neko-dl https://example.com/file.iso | neko-dl https://example.com/file.iso -o ~/Downloads/
+
+exec "$(dirname "$(readlink -f "$0")")/neko-aggregate" download "$@"
