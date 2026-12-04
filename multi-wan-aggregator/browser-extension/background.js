@@ -4,7 +4,7 @@ const MIN_INTERCEPT_DEFAULT = 2 * 1024 * 1024; // 2 MiB
 async function getPrefs() {
   return await browser.storage.local.get({
     autoIntercept: true,
-    interceptSingleLink: false,
+    interceptSingleLink: true,
     minBytes: MIN_INTERCEPT_DEFAULT
   });
 }
@@ -124,4 +124,4 @@ async function updateBadge() {
 }
 
 updateBadge();
-setInterval(updateBadge, 15000);
+setInterval(updateBadge, 60000);

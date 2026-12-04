@@ -29,13 +29,13 @@ DAEMON_BIN=$(resolve_daemon_bin)
 API_BASE="${NEKO_AGGREGATE_API:-http://127.0.0.1:17420}"
 
 ensure_daemon() {
-  if curl --noproxy '*' -fsS --max-time 1 "$API_BASE/api/status" >/dev/null 2>&1; then
+  if /usr/bin/curl --noproxy '*' -fsS --max-time 1 "$API_BASE/api/status" >/dev/null 2>&1; then
     return 0
   fi
   if systemctl --user is-enabled neko-aggregate.service >/dev/null 2>&1; then
     systemctl --user start neko-aggregate.service >/dev/null 2>&1 || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      if curl --noproxy '*' -fsS --max-time 1 "$API_BASE/api/status" >/dev/null 2>&1; then
+      if /usr/bin/curl --noproxy '*' -fsS --max-time 1 "$API_BASE/api/status" >/dev/null 2>&1; then
         return 0
       fi
       sleep 0.3
@@ -101,12 +101,12 @@ case "$cmd" in
       echo "Usage: neko-aggregate xfer <url> <output>" >&2
       exit 2
     fi
-    if curl --noproxy '*' -fL -# --get --data-urlencode "url=$url" "$API_BASE/api/stream" -o "$out"; then
+    if /usr/bin/curl --noproxy '*' -fL -# --get --data-urlencode "url=$url" "$API_BASE/api/stream" -o "$out"; then
       exit 0
     else
       rc=$?
       if (( rc == 7 )); then
-        exec curl -fL -C - -o "$out" "$url"
+        exec /usr/bin/curl -fL -C - -o "$out" "$url"
       fi
       exit "$rc"
     fi
@@ -119,11 +119,12 @@ case "$cmd" in
       exit 2
     fi
     ensure_daemon
-    exec curl --noproxy '*' -fsSL --get --data-urlencode "url=$url" "$API_BASE/api/stream"
+    exec /usr/bin/curl --noproxy '*' -fsSL --get --data-urlencode "url=$url" "$API_BASE/api/stream"
     ;;
 
   *)
     ensure_daemon
+    export NEKO_AGGREGATE_NO_PROXY=1
     exec python3 - "$API_BASE" "$cmd" "$@" <<'PYEOF'
 import json
 import os
@@ -386,6 +387,8 @@ elif CMD == "download":
     uplinks = []
     no_wait = False
     quiet = False
+    use_stderr = False
+    resume_partial = False
     i = 0
     while i < len(ARGS):
         a = ARGS[i]
@@ -400,8 +403,20 @@ elif CMD == "download":
         elif a == "--uplink" and i + 1 < len(ARGS):
             uplinks.append(ARGS[i + 1])
             i += 2
+        elif a in ("--resume-partial", "--continue"):
+            resume_partial = True
+            i += 1
+        elif a == "-C":
+            resume_partial = True
+            if i + 1 < len(ARGS) and ARGS[i + 1] == "-":
+                i += 2
+            else:
+                i += 1
         elif a == "--no-wait":
             no_wait = True
+            i += 1
+        elif a == "--stderr":
+            use_stderr = True
             i += 1
         elif a in ("-q", "--quiet"):
             quiet = True
@@ -414,7 +429,7 @@ elif CMD == "download":
             sys.exit(2)
 
     if not url:
-        sys.stderr.write("Usage: neko-aggregate download <url> [-o path] [-H 'Key: Value'] [--uplink iface] [--no-wait]\n")
+        sys.stderr.write("Usage: neko-aggregate download <url> [-o path] [-H 'Key: Value'] [--uplink iface] [-C|--resume-partial] [--stderr] [--no-wait]\n")
         sys.exit(2)
 
     payload = {"url": url}
@@ -424,14 +439,19 @@ elif CMD == "download":
         payload["headers"] = headers
     if uplinks:
         payload["uplinks"] = uplinks
+    if resume_partial:
+        payload["resumePartial"] = True
 
+    out_stream = sys.stderr if use_stderr else sys.stdout
     job = api_req("/api/downloads", "POST", payload)
     jid = job["id"]
     if no_wait:
-        print(f"Queued download [{jid}]")
+        out_stream.write(f"Queued download [{jid}]\n")
+        out_stream.flush()
         sys.exit(0)
 
-    is_tty = sys.stdout.isatty() and not quiet
+    is_tty = out_stream.isatty() and not quiet
+    last_log = time.monotonic() - 7.0
     try:
         while True:
             cur = api_req(f"/api/downloads/{jid}")
@@ -443,27 +463,38 @@ elif CMD == "download":
                 parts = [f"{u['label']} {fmt_rate(u.get('bytesPerSec', 0))}" for u in (cur.get("uplinks") or [])]
                 link_str = " + ".join(parts) if parts else "probing…"
                 line = f"\r{pct:5.1f}% [{bar}] {fmt_bytes(cur.get('downloadedBytes'))}/{fmt_bytes(cur.get('totalBytes'))} @ {fmt_rate(cur.get('bytesPerSec'))} | {link_str} | ETA {fmt_eta(cur.get('etaSeconds'))}"
-                sys.stdout.write(line[:140].ljust(140))
-                sys.stdout.flush()
+                out_stream.write(line[:140].ljust(140))
+                out_stream.flush()
+            elif not quiet and state == "running":
+                now_t = time.monotonic()
+                if now_t - last_log >= 10.0:
+                    last_log = now_t
+                    pct = cur.get("progress", 0) * 100
+                    parts = [f"{u['label']} {fmt_rate(u.get('bytesPerSec', 0))}" for u in (cur.get("uplinks") or [])]
+                    link_str = " + ".join(parts) if parts else "single/probing"
+                    out_stream.write(f"[neko-dl] {pct:5.1f}% {fmt_bytes(cur.get('downloadedBytes'))}/{fmt_bytes(cur.get('totalBytes'))} @ {fmt_rate(cur.get('bytesPerSec'))} ({link_str}) ETA {fmt_eta(cur.get('etaSeconds'))}\n")
+                    out_stream.flush()
             if state == "completed":
                 if is_tty:
-                    print()
+                    out_stream.write("\n")
                 if not quiet:
                     parts = [f"{u['label']} {fmt_bytes(u.get('bytes'))}" for u in (cur.get("uplinks") or []) if u.get("bytes", 0) > 0]
                     breakdown = f"  [{', '.join(parts)}]" if parts else ""
-                    print(f"Saved: {cur.get('outputPath')} ({fmt_bytes(cur.get('totalBytes'))} @ {fmt_rate(cur.get('avgBytesPerSec'))} avg){breakdown}")
+                    out_stream.write(f"Saved: {cur.get('outputPath')} ({fmt_bytes(cur.get('totalBytes'))} @ {fmt_rate(cur.get('avgBytesPerSec'))} avg){breakdown}\n")
+                    out_stream.flush()
                 sys.exit(0)
             if state in ("failed", "cancelled", "paused"):
                 if is_tty:
-                    print()
+                    out_stream.write("\n")
                 sys.stderr.write(f"Download {state}: {cur.get('error', '')}\n")
                 sys.exit(1)
             time.sleep(0.35)
     except KeyboardInterrupt:
         api_req(f"/api/downloads/{jid}/pause", "POST", {})
         if is_tty:
-            print()
-        print(f"Paused download [{jid}] — resume anytime with: neko-aggregate resume {jid}")
+            out_stream.write("\n")
+        out_stream.write(f"Paused download [{jid}] — resume anytime with: neko-aggregate resume {jid}\n")
+        out_stream.flush()
         sys.exit(130)
 
 else:

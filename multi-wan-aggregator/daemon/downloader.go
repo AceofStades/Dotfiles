@@ -91,10 +91,15 @@ type DownloadJob struct {
 	startedAt  time.Time
 	finishedAt time.Time
 
-	downloaded atomic.Int64
-	lastTotal  int64
-	lastTick   time.Time
-	curRate    float64
+	downloaded   atomic.Int64
+	resumedBytes int64
+	lastTotal    int64
+	lastTick     time.Time
+	curRate      float64
+
+	refreshMu     sync.Mutex
+	lastRefreshAt time.Time
+	refreshCount  int
 
 	trackers   map[string]*uplinkTracker
 	file       *os.File
@@ -334,8 +339,12 @@ func (j *DownloadJob) Snapshot() DownloadSnapshot {
 		elapsed = j.finishedAt.Sub(j.startedAt).Seconds()
 	}
 	avgRate := 0.0
+	sessionDL := dl - j.resumedBytes
+	if sessionDL < 0 {
+		sessionDL = 0
+	}
 	if elapsed > 0.05 {
-		avgRate = float64(dl) / elapsed
+		avgRate = float64(sessionDL) / elapsed
 	}
 
 	progress := 0.0
@@ -595,7 +604,7 @@ func extractFilename(cd string, u *url.URL) string {
 	return "download.bin"
 }
 
-func resolveOutputPath(req DownloadRequest, probedName, defaultDir string) (string, string) {
+func resolveOutputPath(req DownloadRequest, probedName, defaultDir string, totalBytes int64) (string, string) {
 	if req.Output != "" {
 		out := req.Output
 		if strings.HasPrefix(out, "~/") {
@@ -608,7 +617,7 @@ func resolveOutputPath(req DownloadRequest, probedName, defaultDir string) (stri
 			if name == "" {
 				name = probedName
 			}
-			return uniquePath(filepath.Join(out, sanitizeFilename(name))), sanitizeFilename(name)
+			return uniquePath(filepath.Join(out, sanitizeFilename(name)), req.ResumePartial, totalBytes), sanitizeFilename(name)
 		}
 		return out, filepath.Base(out)
 	}
@@ -618,7 +627,7 @@ func resolveOutputPath(req DownloadRequest, probedName, defaultDir string) (stri
 	}
 	name = sanitizeFilename(name)
 	_ = os.MkdirAll(defaultDir, 0o755)
-	full := uniquePath(filepath.Join(defaultDir, name))
+	full := uniquePath(filepath.Join(defaultDir, name), req.ResumePartial, totalBytes)
 	return full, filepath.Base(full)
 }
 
@@ -630,13 +639,17 @@ func sanitizeFilename(name string) string {
 	return name
 }
 
-func uniquePath(path string) string {
+func uniquePath(path string, resumePartial bool, totalBytes int64) string {
 	fi, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return path
 	}
 	// If the browser just created a 0-byte placeholder right before cancelling, reuse exact filename
 	if err == nil && fi.Size() == 0 && time.Since(fi.ModTime()) < 30*time.Second {
+		return path
+	}
+	// If caller asked to adopt/continue an existing partial file, reuse exact path
+	if resumePartial && err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && (totalBytes <= 0 || fi.Size() < totalBytes) {
 		return path
 	}
 	// If matching .neko-part exists for resume, keep exact target path
@@ -713,7 +726,7 @@ func (j *DownloadJob) run() {
 	}
 
 	cfg := j.store.Get()
-	outPath, filename := resolveOutputPath(j.req, probeRes.filename, cfg.DefaultDownloadDir)
+	outPath, filename := resolveOutputPath(j.req, probeRes.filename, cfg.DefaultDownloadDir, probeRes.totalBytes)
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		j.fail(err)
 		return
@@ -887,6 +900,7 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 	// Check if an existing partial file + checkpoint metadata matches for clean resume
 	resumedBytes := int64(0)
 	resumedDone := 0
+	adoptedPartial := false
 	if raw, err := os.ReadFile(j.metaPath); err == nil {
 		var meta checkpointMeta
 		if json.Unmarshal(raw, &meta) == nil && meta.TotalBytes == total && meta.ChunkSize == chunkSize && len(meta.Done) == numChunks {
@@ -902,6 +916,27 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 		}
 	}
 
+	// Adopt an existing contiguous partial file (e.g. from `curl -C -` or `-C -`)
+	if resumedDone == 0 && j.req.ResumePartial {
+		if fi, serr := os.Stat(j.outputPath); serr == nil && fi.Mode().IsRegular() && fi.Size() > 0 && fi.Size() < total {
+			completeChunks := int(fi.Size() / chunkSize)
+			if completeChunks > 0 && completeChunks < numChunks {
+				_ = os.Remove(j.partPath)
+				_ = os.Remove(j.metaPath)
+				if rerr := os.Rename(j.outputPath, j.partPath); rerr == nil {
+					for i := 0; i < completeChunks; i++ {
+						chunks[i].State = chunkDone
+					}
+					resumedDone = completeChunks
+					resumedBytes = int64(completeChunks) * chunkSize
+					adoptedPartial = true
+					log.Printf("[download %s] adopted partial file %s (%d/%d chunks = %s)",
+						j.id, j.outputPath, completeChunks, numChunks, formatBytesHuman(resumedBytes))
+				}
+			}
+		}
+	}
+
 	flags := os.O_CREATE | os.O_RDWR
 	if resumedDone == 0 {
 		flags |= os.O_TRUNC
@@ -910,7 +945,7 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 	if err != nil {
 		return err
 	}
-	if resumedDone == 0 {
+	if resumedDone == 0 || adoptedPartial {
 		if err := f.Truncate(total); err != nil {
 			_ = f.Close()
 			return err
@@ -920,6 +955,9 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 	j.downloaded.Store(resumedBytes)
 
 	j.mu.Lock()
+	j.resumedBytes = resumedBytes
+	j.lastTotal = resumedBytes
+	j.lastTick = time.Now()
 	j.chunked = true
 	j.chunkSize = chunkSize
 	j.chunks = chunks
@@ -930,21 +968,21 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 		return f.Sync()
 	}
 
-	parsedTarget, _ := url.Parse(targetURL)
-	targetHost := ""
-	if parsedTarget != nil {
-		targetHost = parsedTarget.Hostname()
-	}
 	parsedOrig, _ := url.Parse(j.req.URL)
 	origHost := ""
 	if parsedOrig != nil {
 		origHost = parsedOrig.Hostname()
 	}
 
+	type poolEntry struct {
+		id     uint64
+		cancel context.CancelFunc
+	}
 	var (
 		wg          sync.WaitGroup
 		workerMu    sync.Mutex
-		activePools = map[string]context.CancelFunc{}
+		activePools = map[string]poolEntry{}
+		nextPoolID  atomic.Uint64
 		fallbackErr atomic.Pointer[error]
 		doneCh      = make(chan struct{})
 		doneOnce    sync.Once
@@ -953,13 +991,14 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 
 	saveCheckpoint := func() {
 		j.mu.Lock()
+		curFinalURL := j.finalURL
 		doneFlags := make([]bool, len(j.chunks))
 		for i, c := range j.chunks {
 			doneFlags[i] = c.State == chunkDone
 		}
 		meta := checkpointMeta{
 			URL:        j.req.URL,
-			FinalURL:   targetURL,
+			FinalURL:   curFinalURL,
 			TotalBytes: total,
 			ChunkSize:  chunkSize,
 			Done:       doneFlags,
@@ -968,6 +1007,9 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 		if data, err := json.Marshal(meta); err == nil {
 			_ = writeFileAtomic(j.metaPath, data, 0o644)
 		}
+	}
+	if adoptedPartial {
+		saveCheckpoint()
 	}
 
 	nextChunk := func(iface string) (*chunkInfo, bool) {
@@ -1011,8 +1053,9 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 			workerMu.Unlock()
 			return
 		}
+		pid := nextPoolID.Add(1)
 		poolCtx, poolCancel := context.WithCancel(j.ctx)
-		activePools[u.Interface] = poolCancel
+		activePools[u.Interface] = poolEntry{id: pid, cancel: poolCancel}
 		workerMu.Unlock()
 
 		streams := j.store.Get().StreamsPerUplink
@@ -1025,14 +1068,21 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 		tr := j.makeTransportForUplink(u, true)
 		client := &http.Client{Transport: tr}
 		tracker := j.getOrCreateTracker(u)
+		var alive atomic.Int32
+		alive.Store(int32(streams))
 
 		for s := 0; s < streams; s++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer func() {
-					if tracker.activeSlots.Load() == 0 {
+					if alive.Add(-1) == 0 {
 						tr.CloseIdleConnections()
+						workerMu.Lock()
+						if cur, ok := activePools[u.Interface]; ok && cur.id == pid {
+							delete(activePools, u.Interface)
+						}
+						workerMu.Unlock()
 					}
 				}()
 				consecutiveFails := 0
@@ -1072,7 +1122,7 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 					}
 
 					tracker.activeSlots.Add(1)
-					err := j.downloadChunk(poolCtx, client, u, tracker, targetURL, targetHost, origHost, chunk, isRace)
+					err := j.downloadChunk(poolCtx, client, u, tracker, origHost, chunk, isRace)
 					tracker.activeSlots.Add(-1)
 
 					if err == nil {
@@ -1087,6 +1137,28 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 						if allDone {
 							finishAll()
 							return
+						}
+					} else if errors.Is(err, errURLRefreshed) {
+						if !isRace {
+							j.mu.Lock()
+							if chunk.State == chunkInFlight && chunk.OwnerIface == u.Interface {
+								chunk.State = chunkPending
+								chunk.OwnerIface = ""
+								chunk.Raced = false
+								chunk.BytesRead = 0
+							}
+							j.mu.Unlock()
+						} else {
+							j.mu.Lock()
+							chunk.Raced = false
+							j.mu.Unlock()
+						}
+						select {
+						case <-poolCtx.Done():
+							return
+						case <-doneCh:
+							return
+						case <-time.After(100 * time.Millisecond):
 						}
 					} else {
 						if errors.Is(err, errRangeNotSupported) {
@@ -1110,6 +1182,9 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 							j.mu.Unlock()
 						}
 						consecutiveFails++
+						if consecutiveFails == 2 {
+							j.mgr.TriggerHealthCheck()
+						}
 						backoff := time.Duration(consecutiveFails) * 400 * time.Millisecond
 						if backoff > 3*time.Second {
 							backoff = 3 * time.Second
@@ -1133,16 +1208,20 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 
 	// Sync active uplink worker pools initially AND on live hot-plug events!
 	syncPools := func() {
-		ups := j.eligibleUplinks(targetHost)
+		_, curHost := j.currentTarget()
+		if curHost == "" {
+			curHost = origHost
+		}
+		ups := j.eligibleUplinks(curHost)
 		want := map[string]*Uplink{}
 		for _, u := range ups {
 			want[u.Interface] = u
 		}
 		workerMu.Lock()
-		for iface, cancelFn := range activePools {
+		for iface, ent := range activePools {
 			if _, keep := want[iface]; !keep {
 				log.Printf("[download %s] uplink %s removed mid-download; redistributing chunks", j.id, iface)
-				cancelFn()
+				ent.cancel()
 				delete(activePools, iface)
 			}
 		}
@@ -1157,12 +1236,14 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 
 	syncPools()
 
-	// Hot-plug coordinator goroutine: immediately spawns workers when a new phone is plugged in mid-download!
+	// Hot-plug coordinator goroutine: immediately spawns workers when a new phone is plugged in mid-download,
+	// and periodically recovers any uplink whose pool exited during a transient glitch.
 	coordDone := make(chan struct{})
 	go func() {
 		defer close(coordDone)
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
+		tickCount := 0
 		for {
 			select {
 			case <-j.ctx.Done():
@@ -1172,6 +1253,7 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 			case <-subCh:
 				syncPools()
 			case <-ticker.C:
+				tickCount++
 				if j.onUpdate != nil {
 					j.onUpdate()
 				}
@@ -1182,11 +1264,14 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 					finishAll()
 					return
 				}
-				// Ensure at least one pool is running if any uplink came back
 				workerMu.Lock()
 				poolCount := len(activePools)
 				workerMu.Unlock()
-				if poolCount == 0 {
+				_, curHost := j.currentTarget()
+				if curHost == "" {
+					curHost = origHost
+				}
+				if poolCount == 0 || (tickCount%5 == 0 && poolCount < len(j.eligibleUplinks(curHost))) {
 					syncPools()
 				}
 			}
@@ -1204,7 +1289,8 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 	if fe := fallbackErr.Load(); fe != nil && errors.Is(*fe, errRangeNotSupported) {
 		_ = f.Close()
 		j.file = nil
-		return j.runSingleStream(targetURL, total)
+		curURL, _ := j.currentTarget()
+		return j.runSingleStream(curURL, total)
 	}
 
 	j.mu.Lock()
@@ -1217,14 +1303,97 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 	return f.Sync()
 }
 
-var errRangeNotSupported = errors.New("server returned 200 instead of 206")
+var (
+	errRangeNotSupported = errors.New("server returned 200 instead of 206")
+	errURLRefreshed      = errors.New("redirect url refreshed")
+)
+
+func (j *DownloadJob) currentTarget() (string, string) {
+	j.mu.Lock()
+	cur := j.finalURL
+	j.mu.Unlock()
+	if cur == "" {
+		cur = j.req.URL
+	}
+	host := ""
+	if p, err := url.Parse(cur); err == nil {
+		host = p.Hostname()
+	}
+	return cur, host
+}
+
+func (j *DownloadJob) refreshFinalURL(staleURL string, preferred *Uplink) (bool, error) {
+	j.refreshMu.Lock()
+	defer j.refreshMu.Unlock()
+
+	j.mu.Lock()
+	curFinal := j.finalURL
+	lastRef := j.lastRefreshAt
+	refCount := j.refreshCount
+	total := j.totalBytes
+	j.mu.Unlock()
+
+	if curFinal != "" && curFinal != staleURL {
+		return true, nil
+	}
+	if refCount >= 20 || (!lastRef.IsZero() && time.Since(lastRef) < 5*time.Second) {
+		return false, nil
+	}
+
+	origHost := ""
+	if p, err := url.Parse(j.req.URL); err == nil {
+		origHost = p.Hostname()
+	}
+
+	var candidates []*Uplink
+	seen := map[string]bool{}
+	if preferred != nil {
+		candidates = append(candidates, preferred)
+		seen[preferred.Interface] = true
+	}
+	for _, u := range j.eligibleUplinks(origHost) {
+		if !seen[u.Interface] {
+			candidates = append(candidates, u)
+			seen[u.Interface] = true
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = []*Uplink{nil}
+	}
+
+	var (
+		res      *probeResult
+		probeErr error
+	)
+	for _, cand := range candidates {
+		res, probeErr = j.probe(cand)
+		if probeErr == nil && res != nil && res.finalURL != "" {
+			break
+		}
+	}
+	if probeErr != nil || res == nil || res.finalURL == "" {
+		return false, probeErr
+	}
+	if total > 0 && res.totalBytes > 0 && res.totalBytes != total {
+		return false, fmt.Errorf("refreshed content size mismatch: got %d want %d", res.totalBytes, total)
+	}
+
+	j.mu.Lock()
+	j.finalURL = res.finalURL
+	j.lastRefreshAt = time.Now()
+	j.refreshCount++
+	cnt := j.refreshCount
+	j.mu.Unlock()
+	log.Printf("[download %s] refreshed redirect URL (attempt %d)", j.id, cnt)
+	return true, nil
+}
 
 func (j *DownloadJob) downloadChunk(
 	parentCtx context.Context,
 	client *http.Client,
 	u *Uplink,
 	tracker *uplinkTracker,
-	targetURL, targetHost, origHost string,
+	origHost string,
 	chunk *chunkInfo,
 	isRace bool,
 ) error {
@@ -1237,11 +1406,12 @@ func (j *DownloadJob) downloadChunk(
 		j.mu.Unlock()
 	}
 
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, targetURL, nil)
+	curURL, curHost := j.currentTarget()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, curURL, nil)
 	if err != nil {
 		return err
 	}
-	j.applyHeaders(req, targetHost, origHost)
+	j.applyHeaders(req, curHost, origHost)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", chunk.Start, chunk.End))
 
 	startTime := time.Now()
@@ -1253,6 +1423,13 @@ func (j *DownloadJob) downloadChunk(
 
 	if resp.StatusCode == http.StatusOK {
 		return errRangeNotSupported
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
+		if j.req.URL != "" && j.req.URL != curURL {
+			if ok, _ := j.refreshFinalURL(curURL, u); ok {
+				return errURLRefreshed
+			}
+		}
 	}
 	if resp.StatusCode != http.StatusPartialContent {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)

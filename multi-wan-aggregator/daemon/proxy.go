@@ -22,9 +22,17 @@ type ProxyServer struct {
 	store    *ConfigStore
 	limiters *LimiterRegistry
 
-	activeConns atomic.Int64
-	listeners   []net.Listener
-	mu          sync.Mutex
+	activeConns     atomic.Int64
+	lastTrafficNano atomic.Int64
+	listeners       []net.Listener
+	mu              sync.Mutex
+}
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
 }
 
 func NewProxyServer(mgr *UplinkManager, dialer *MultiDialer, store *ConfigStore, limiters *LimiterRegistry) *ProxyServer {
@@ -38,6 +46,16 @@ func NewProxyServer(mgr *UplinkManager, dialer *MultiDialer, store *ConfigStore,
 
 func (p *ProxyServer) HasActive() bool {
 	return p.activeConns.Load() > 0
+}
+
+// HasRecentTraffic reports whether actual payload bytes flowed through the proxy
+// within the given window (ignoring idle keep-alive tunnels).
+func (p *ProxyServer) HasRecentTraffic(window time.Duration) bool {
+	ts := p.lastTrafficNano.Load()
+	if ts == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, ts)) < window
 }
 
 func (p *ProxyServer) Start(ctx context.Context) error {
@@ -179,12 +197,13 @@ func (p *ProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	hostOnly := r.URL.Hostname()
-	// Transparently split plain HTTP GET downloads >= 2 MiB into parallel chunks
-	// across ALL active uplinks whenever aggregating in non-sticky mode!
+	// Transparently split plain HTTP GET downloads into parallel chunks across
+	// active uplinks whenever non-sticky and enabled (also enables live hot-plug
+	// if a second WAN connects mid-download).
 	if !sticky && r.Method == http.MethodGet && r.Header.Get("Range") == "" &&
 		r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == "" &&
 		(!p.dialer.bypassLocal || !isLocalOrPrivateTarget(hostOnly)) &&
-		len(p.mgr.ActiveUplinks()) >= 2 {
+		p.store.Get().Enabled && len(p.mgr.ActiveUplinks()) >= 1 {
 		hdrs := map[string]string{}
 		for k, vals := range r.Header {
 			if len(vals) > 0 {
@@ -246,7 +265,7 @@ func (p *ProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Request, 
 
 	start := time.Now()
 	n, _ := p.copyAccounted(r.Context(), w, resp.Body, chosen)
-	if chosen != nil && n > 64*1024 {
+	if chosen != nil && n > 512*1024 {
 		if dt := time.Since(start).Seconds(); dt > 0.05 {
 			p.mgr.RecordThroughput(chosen.Interface, float64(n)/dt)
 		}
@@ -421,7 +440,7 @@ func (p *ProxyServer) relay(clientConn, upstream net.Conn, uplink *Uplink, relea
 	}()
 
 	wg.Wait()
-	if uplink != nil && rxTotal.Load() > 128*1024 {
+	if uplink != nil && rxTotal.Load() > 512*1024 {
 		if dt := time.Since(start).Seconds(); dt > 0.1 {
 			p.mgr.RecordThroughput(uplink.Interface, float64(rxTotal.Load())/dt)
 		}
@@ -429,11 +448,15 @@ func (p *ProxyServer) relay(clientConn, upstream net.Conn, uplink *Uplink, relea
 }
 
 func (p *ProxyServer) copyAccounted(ctx context.Context, dst io.Writer, src io.Reader, uplink *Uplink) (int64, error) {
-	buf := make([]byte, 32*1024)
+	bp := relayBufPool.Get().(*[]byte)
+	buf := *bp
+	defer relayBufPool.Put(bp)
+
 	var total int64
 	for {
 		n, rerr := src.Read(buf)
 		if n > 0 {
+			p.lastTrafficNano.Store(time.Now().UnixNano())
 			if uplink != nil {
 				if pol := p.store.UplinkPolicy(uplink.Interface); pol.SpeedLimitMBps > 0 {
 					if lerr := p.limiters.Get(uplink.Interface, pol.SpeedLimitMBps).Wait(ctx, n); lerr != nil {
