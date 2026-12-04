@@ -1,0 +1,169 @@
+#!/bin/bash
+
+# neko:summary=Route sudo package managers and downloaders through Neko Multi-Link when aggregating
+# neko:group=network
+# neko:name=aggregate-sudo
+# neko:hidden=true
+# neko:args=[sudo args...]
+
+set -u
+
+state_file="${XDG_RUNTIME_DIR:-/tmp}/neko/aggregate.json"
+aggregating=0
+if [[ -r $state_file ]]; then
+  content=$(< "$state_file")
+  if [[ $content == *'"aggregating":true'* ]]; then
+    aggregating=1
+  fi
+fi
+
+if (( aggregating == 0 )); then
+  exec /usr/bin/sudo "$@"
+fi
+
+# Parse sudo flags so `sudo -v`, `sudo -k`, etc. pass through untouched.
+sudo_opts=()
+cmd_args=()
+found_cmd=0
+skip_next=0
+
+for arg in "$@"; do
+  if (( found_cmd == 1 )); then
+    cmd_args+=("$arg")
+    continue
+  fi
+  if (( skip_next == 1 )); then
+    sudo_opts+=("$arg")
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    --)
+      sudo_opts+=("$arg")
+      found_cmd=1
+      ;;
+    -C | -D | -g | -h | -p | -R | -r | -T | -t | -U | -u)
+      sudo_opts+=("$arg")
+      skip_next=1
+      ;;
+    -*)
+      sudo_opts+=("$arg")
+      ;;
+    *)
+      found_cmd=1
+      cmd_args+=("$arg")
+      ;;
+  esac
+done
+
+if (( ${#cmd_args[@]} == 0 )); then
+  exec /usr/bin/sudo "$@"
+fi
+
+cmd_base=${cmd_args[0]##*/}
+
+# For pacman sync/upgrade downloads (-S / -Syu / -Sw), generate a temporary config
+# inheriting /etc/pacman.conf with a chunk-splitting XferCommand backed by
+# neko-aggregated's /api/stream endpoint (works cleanly under DownloadUser=alpm!).
+if [[ $cmd_base == "pacman" ]]; then
+  is_sync_download=0
+  has_custom_config=0
+  custom_config_val=""
+  expect_cfg=0
+
+  for a in "${cmd_args[@]:1}"; do
+    if (( expect_cfg == 1 )); then
+      custom_config_val="$a"
+      expect_cfg=0
+      continue
+    fi
+    case "$a" in
+      --config)
+        has_custom_config=1
+        expect_cfg=1
+        ;;
+      --config=*)
+        has_custom_config=1
+        custom_config_val=${a#--config=}
+        ;;
+      --sync)
+        is_sync_download=1
+        ;;
+      --search | --info | --list | --groups | --help | -h)
+        is_sync_download=0
+        break
+        ;;
+      -S*)
+        # Skip read-only sync queries (-Ss, -Si, -Sl, -Sg, -Sq, -Sh)
+        if [[ $a != *[silgqh]* ]]; then
+          is_sync_download=1
+        fi
+        ;;
+    esac
+  done
+
+  if (( is_sync_download == 1 )) && (( has_custom_config == 0 || custom_config_val == "/etc/pacman.conf" )); then
+    tmpconf=$(mktemp /tmp/neko-pacman-XXXXXX.conf)
+    chmod 644 "$tmpconf"
+    trap 'rm -f "$tmpconf"' EXIT INT TERM
+    xfer_line='XferCommand = /usr/bin/sh -c '\''/usr/bin/curl --noproxy "*" -fL -# --get --data-urlencode "url=$1" "http://127.0.0.1:17420/api/stream" -o "$2"; rc=$?; if [ "$rc" -eq 7 ]; then exec /usr/bin/curl -fL -C - -o "$2" "$1"; fi; exit "$rc"'\'' _ %u %o'
+    awk -v xfer="$xfer_line" '
+      /^XferCommand[[:space:]]*=/ { next }
+      /^\[options\]/ { print; print xfer; next }
+      { print }
+    ' /etc/pacman.conf >"$tmpconf"
+
+    patched_args=("${cmd_args[0]}")
+    if (( has_custom_config == 1 )); then
+      skip_cfg=0
+      for a in "${cmd_args[@]:1}"; do
+        if (( skip_cfg == 1 )); then
+          patched_args+=("$tmpconf")
+          skip_cfg=0
+          continue
+        fi
+        if [[ $a == "--config" ]]; then
+          patched_args+=("--config")
+          skip_cfg=1
+        elif [[ $a == "--config=/etc/pacman.conf" ]]; then
+          patched_args+=("--config=$tmpconf")
+        else
+          patched_args+=("$a")
+        fi
+      done
+    else
+      patched_args+=("--config" "$tmpconf" "${cmd_args[@]:1}")
+    fi
+
+    /usr/bin/sudo "${sudo_opts[@]}" /usr/bin/env \
+      HTTP_PROXY="http://127.0.0.1:17421" \
+      HTTPS_PROXY="http://127.0.0.1:17421" \
+      ALL_PROXY="socks5h://127.0.0.1:17422" \
+      http_proxy="http://127.0.0.1:17421" \
+      https_proxy="http://127.0.0.1:17421" \
+      all_proxy="socks5h://127.0.0.1:17422" \
+      NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
+      no_proxy="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
+      "${patched_args[@]}"
+    rc=$?
+    rm -f "$tmpconf"
+    exit "$rc"
+  fi
+fi
+
+case "$cmd_base" in
+  pacman | flatpak | curl | wget | aria2c | git | pip | pip3 | uv | npm | pnpm | yarn | cargo | go | rustup | docker | podman | yt-dlp | reflector | fwupdmgr)
+    exec /usr/bin/sudo "${sudo_opts[@]}" /usr/bin/env \
+      HTTP_PROXY="http://127.0.0.1:17421" \
+      HTTPS_PROXY="http://127.0.0.1:17421" \
+      ALL_PROXY="socks5h://127.0.0.1:17422" \
+      http_proxy="http://127.0.0.1:17421" \
+      https_proxy="http://127.0.0.1:17421" \
+      all_proxy="socks5h://127.0.0.1:17422" \
+      NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
+      no_proxy="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
+      "${cmd_args[@]}"
+    ;;
+esac
+
+exec /usr/bin/sudo "$@"

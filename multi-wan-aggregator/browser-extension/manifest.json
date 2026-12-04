@@ -1,0 +1,32 @@
+{
+  "manifest_version": 2,
+  "name": "Neko Multi-Link Downloader",
+  "version": "1.0.2",
+  "description": "Automatically accelerates browser downloads across all active network connections via Neko OS Multi-Link.",
+  "icons": {
+    "48": "icon.svg",
+    "96": "icon.svg"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "neko-multilink@local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "downloads",
+    "cookies",
+    "contextMenus",
+    "storage",
+    "http://127.0.0.1:17420/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "browser_action": {
+    "default_icon": "icon.svg",
+    "default_title": "Neko Multi-Link",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,134 @@
+#!/bin/bash
+
+# neko:summary=Auto-split interactive curl file downloads across all active network connections
+# neko:group=network
+# neko:name=curl-wrap
+# neko:hidden=true
+# neko:args=[curl args...]
+
+set -u
+
+# Only intercept interactive terminal file downloads when Multi-Link is actively aggregating 2+ links.
+state_file="${XDG_RUNTIME_DIR:-/tmp}/neko/aggregate.json"
+if [[ ! -t 1 || ! -r $state_file ]]; then
+  exec /usr/bin/curl "$@"
+fi
+content=$(< "$state_file")
+if [[ $content != *'"aggregating":true'* ]]; then
+  exec /usr/bin/curl "$@"
+fi
+
+# Strictly parse args: only accelerate simple GET file downloads (-O / -o <file>) with a single http(s) URL.
+remote_name=0
+out_path=""
+url=""
+headers=()
+skip_next=0
+next_kind=""
+
+for arg in "$@"; do
+  if (( skip_next == 1 )); then
+    case "$next_kind" in
+      out) out_path="$arg" ;;
+      hdr) headers+=(-H "$arg") ;;
+      ua)  headers+=(-H "User-Agent: $arg") ;;
+      ref) headers+=(-H "Referer: $arg") ;;
+    esac
+    skip_next=0
+    next_kind=""
+    continue
+  fi
+
+  case "$arg" in
+    -O | --remote-name)
+      remote_name=1
+      ;;
+    -o | --output)
+      skip_next=1
+      next_kind="out"
+      ;;
+    -H | --header)
+      skip_next=1
+      next_kind="hdr"
+      ;;
+    -A | --user-agent)
+      skip_next=1
+      next_kind="ua"
+      ;;
+    -e | --referer)
+      skip_next=1
+      next_kind="ref"
+      ;;
+    -L | --location | -f | --fail | -s | --silent | -S | --show-error | -# | --progress-bar | -C)
+      # Allowed common flags; note -C takes an arg ("-"), handle below if separate
+      if [[ $arg == "-C" ]]; then
+        skip_next=1
+        next_kind="ignore"
+      fi
+      ;;
+    -[!-]*)
+      # Combined short flags like -LO, -fSLO, -fsSLO
+      flags=${arg#-}
+      while [[ -n $flags ]]; do
+        ch=${flags:0:1}
+        flags=${flags:1}
+        case "$ch" in
+          O) remote_name=1 ;;
+          L | f | s | S | '#') ;;
+          o)
+            if [[ -n $flags ]]; then
+              out_path="$flags"
+              flags=""
+            else
+              skip_next=1
+              next_kind="out"
+            fi
+            ;;
+          *)
+            exec /usr/bin/curl "$@"
+            ;;
+        esac
+      done
+      ;;
+    http://* | https://*)
+      if [[ -n $url ]]; then
+        # Multiple URLs -> let real curl handle it
+        exec /usr/bin/curl "$@"
+      fi
+      url="$arg"
+      ;;
+    *)
+      # Any exotic flag, method, data, upload, auth, proxy, or non-http URL -> real curl
+      exec /usr/bin/curl "$@"
+      ;;
+  esac
+done
+
+if [[ -z $url ]]; then
+  exec /usr/bin/curl "$@"
+fi
+if (( remote_name == 0 )) && [[ -z $out_path ]]; then
+  exec /usr/bin/curl "$@"
+fi
+if [[ $out_path == "-" || $out_path == "/dev/null" ]]; then
+  exec /usr/bin/curl "$@"
+fi
+
+dl_args=("$url")
+if [[ -n $out_path ]]; then
+  dl_args+=(-o "$out_path")
+else
+  # -O saves in current working directory with remote filename
+  dl_args+=(-o "$PWD")
+fi
+if (( ${#headers[@]} > 0 )); then
+  dl_args+=("${headers[@]}")
+fi
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+if "$SCRIPT_DIR/neko-aggregate" download "${dl_args[@]}"; then
+  exit 0
+fi
+
+# Clean fallback to stock curl on any error
+exec /usr/bin/curl "$@"

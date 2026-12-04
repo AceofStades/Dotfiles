@@ -1,0 +1,14 @@
+[Unit]
+Description=Neko OS Multi-Link Bandwidth Aggregation Daemon
+After=network-online.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/neko-aggregated
+Restart=always
+RestartSec=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+[Install]
+WantedBy=default.target

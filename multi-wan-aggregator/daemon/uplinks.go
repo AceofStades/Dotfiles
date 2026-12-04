@@ -1,0 +1,1225 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type rxTxSample struct {
+	rx   uint64
+	tx   uint64
+	at   time.Time
+}
+
+type UplinkManager struct {
+	store *ConfigStore
+
+	mu          sync.RWMutex
+	uplinks     map[string]*Uplink
+	ordered     []*Uplink
+	samples     map[string]rxTxSample
+	ewma        map[string]float64
+	sessionUse  map[string]int64
+	activeConns map[string]*atomic.Int64
+	listeners   []chan struct{}
+	syncMu      sync.Mutex
+	onChange    func()
+}
+
+func NewUplinkManager(store *ConfigStore, onChange func()) *UplinkManager {
+	return &UplinkManager{
+		store:       store,
+		uplinks:     map[string]*Uplink{},
+		samples:     map[string]rxTxSample{},
+		ewma:        map[string]float64{},
+		sessionUse:  map[string]int64{},
+		activeConns: map[string]*atomic.Int64{},
+		onChange:    onChange,
+	}
+}
+
+func (m *UplinkManager) Subscribe() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	m.mu.Lock()
+	m.listeners = append(m.listeners, ch)
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for i, c := range m.listeners {
+			if c == ch {
+				m.listeners = append(m.listeners[:i], m.listeners[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+func (m *UplinkManager) notifyListeners() {
+	m.mu.RLock()
+	listeners := append([]chan struct{}(nil), m.listeners...)
+	m.mu.RUnlock()
+	for _, ch := range listeners {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	if m.onChange != nil {
+		m.onChange()
+	}
+}
+
+func (m *UplinkManager) ConnCounter(iface string) *atomic.Int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.activeConns[iface]
+	if !ok {
+		c = &atomic.Int64{}
+		m.activeConns[iface] = c
+	}
+	return c
+}
+
+func (m *UplinkManager) RecordBytes(iface string, n int64) {
+	if n <= 0 {
+		return
+	}
+	daily := m.store.AddUsage(iface, n)
+	m.mu.Lock()
+	m.sessionUse[iface] += n
+	u, ok := m.uplinks[iface]
+	if ok {
+		u.SessionBytes = m.sessionUse[iface]
+		u.DailyBytes = daily
+		if u.DailyBudgetGB > 0 && float64(daily) >= u.DailyBudgetGB*1024*1024*1024 {
+			if !u.BudgetExceeded {
+				u.BudgetExceeded = true
+				u.Active = false
+				u.StatusReason = "Daily data budget reached"
+			}
+		}
+	}
+	m.mu.Unlock()
+}
+
+func (m *UplinkManager) RecordThroughput(iface string, bytesPerSec float64) {
+	if bytesPerSec <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prev := m.ewma[iface]
+	if prev <= 0 {
+		m.ewma[iface] = bytesPerSec
+	} else {
+		m.ewma[iface] = prev*0.7 + bytesPerSec*0.3
+	}
+	if u, ok := m.uplinks[iface]; ok {
+		u.EwmaBytesPerSec = m.ewma[iface]
+	}
+}
+
+func (m *UplinkManager) Snapshot() []*Uplink {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*Uplink, 0, len(m.ordered))
+	for _, u := range m.ordered {
+		cp := *u
+		if c, ok := m.activeConns[u.Interface]; ok {
+			cp.ActiveConns = c.Load()
+		}
+		out = append(out, &cp)
+	}
+	return out
+}
+
+func (m *UplinkManager) ActiveUplinks() []*Uplink {
+	all := m.Snapshot()
+	if !m.store.Get().Enabled {
+		// When aggregation is disabled, still return the single primary healthy uplink for CLI downloads
+		for _, u := range all {
+			if u.Healthy() && u.Enabled && u.DuplicateOf == "" {
+				return []*Uplink{u}
+			}
+		}
+		return nil
+	}
+	var active []*Uplink
+	for _, u := range all {
+		if u.Active && u.Healthy() && !u.BudgetExceeded {
+			active = append(active, u)
+		}
+	}
+	return active
+}
+
+func (m *UplinkManager) GetUplink(iface string) *Uplink {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if u, ok := m.uplinks[iface]; ok {
+		cp := *u
+		return &cp
+	}
+	return nil
+}
+
+func (m *UplinkManager) SampleRates() (float64, float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	var totalRx, totalTx float64
+	for _, u := range m.ordered {
+		rx, okRx := readSysUint64(filepath.Join("/sys/class/net", u.Interface, "statistics/rx_bytes"))
+		tx, okTx := readSysUint64(filepath.Join("/sys/class/net", u.Interface, "statistics/tx_bytes"))
+		if !okRx || !okTx {
+			continue
+		}
+		prev, hasPrev := m.samples[u.Interface]
+		m.samples[u.Interface] = rxTxSample{rx: rx, tx: tx, at: now}
+		if hasPrev {
+			dt := now.Sub(prev.at).Seconds()
+			if dt > 0.05 {
+				if rx >= prev.rx {
+					u.RxBytesPerSec = float64(rx-prev.rx) / dt
+				}
+				if tx >= prev.tx {
+					u.TxBytesPerSec = float64(tx-prev.tx) / dt
+				}
+			}
+		}
+		if u.Active || u.Healthy() {
+			totalRx += u.RxBytesPerSec
+			totalTx += u.TxBytesPerSec
+		}
+	}
+	return totalRx, totalTx
+}
+
+func readSysUint64(path string) (uint64, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func readSysString(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func isVirtualInterface(dev string) bool {
+	prefixes := []string{"lo", "docker", "br-", "veth", "virbr", "tailscale", "wg", "tun", "tap", "p2p-"}
+	for _, p := range prefixes {
+		if dev == p || strings.HasPrefix(dev, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectDriver(dev string) string {
+	target, err := filepath.EvalSymlinks(filepath.Join("/sys/class/net", dev, "device", "driver"))
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(target)
+}
+
+func isUSBTetherDriver(driver string) bool {
+	switch driver {
+	case "rndis_host", "cdc_ether", "cdc_ncm", "cdc_mbim", "ipheth", "qmi_wwan", "cdc_subset":
+		return true
+	}
+	return false
+}
+
+func usbParentAttr(dev, attr string) string {
+	devPath, err := filepath.EvalSymlinks(filepath.Join("/sys/class/net", dev, "device"))
+	if err != nil {
+		return ""
+	}
+	parent := filepath.Dir(devPath)
+	if v := readSysString(filepath.Join(parent, attr)); v != "" {
+		return v
+	}
+	return readSysString(filepath.Join(devPath, attr))
+}
+
+func detectFriendlyLabel(dev, nmType, connName, driver string) (string, UplinkKind) {
+	if nmType == "wifi" || exists(filepath.Join("/sys/class/net", dev, "wireless")) {
+		if connName != "" {
+			return connName, KindWiFi
+		}
+		return "Wi-Fi (" + dev + ")", KindWiFi
+	}
+	if isUSBTetherDriver(driver) {
+		prod := usbParentAttr(dev, "product")
+		mfg := usbParentAttr(dev, "manufacturer")
+		if prod != "" && !strings.EqualFold(prod, "USB") {
+			if mfg != "" && !strings.Contains(strings.ToLower(prod), strings.ToLower(mfg)) {
+				return mfg + " " + prod, KindUSBTether
+			}
+			return prod, KindUSBTether
+		}
+		if mfg != "" {
+			return mfg + " USB Tether", KindUSBTether
+		}
+		return "USB Phone (" + dev + ")", KindUSBTether
+	}
+	if nmType == "gsm" || nmType == "cdma" {
+		if connName != "" {
+			return connName, KindWWAN
+		}
+		return "Cellular (" + dev + ")", KindWWAN
+	}
+	prod := usbParentAttr(dev, "product")
+	if strings.Contains(strings.ToLower(prod), "lan") || strings.Contains(strings.ToLower(prod), "ethernet") || prod == "" {
+		return "Ethernet", KindEthernet
+	}
+	return prod, KindEthernet
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+type nmActiveConn struct {
+	Device string
+	Type   string
+	Name   string
+	UUID   string
+}
+
+func discoverNMActive() ([]nmActiveConn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// Use colon-escaped nmcli output
+	out, err := exec.CommandContext(ctx, "nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status").Output()
+	if err != nil {
+		return nil, err
+	}
+	uuidByDev := map[string]string{}
+	if actOut, err := exec.CommandContext(ctx, "nmcli", "-t", "-f", "DEVICE,UUID", "connection", "show", "--active").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(actOut)), "\n") {
+			parts := splitNMFields(line)
+			if len(parts) >= 2 && parts[0] != "" {
+				uuidByDev[parts[0]] = parts[1]
+			}
+		}
+	}
+
+	var conns []nmActiveConn
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := splitNMFields(line)
+		if len(parts) < 4 {
+			continue
+		}
+		dev, dtype, state, name := parts[0], parts[1], parts[2], parts[3]
+		if dev == "" || state != "connected" || isVirtualInterface(dev) {
+			continue
+		}
+		if dtype != "ethernet" && dtype != "wifi" && dtype != "gsm" && dtype != "cdma" {
+			continue
+		}
+		conns = append(conns, nmActiveConn{
+			Device: dev,
+			Type:   dtype,
+			Name:   name,
+			UUID:   uuidByDev[dev],
+		})
+	}
+	return conns, nil
+}
+
+func splitNMFields(line string) []string {
+	var fields []string
+	var cur strings.Builder
+	escaped := false
+	for _, r := range line {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == ':' {
+			fields = append(fields, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	fields = append(fields, cur.String())
+	return fields
+}
+
+type ipRouteEntry struct {
+	Dst     string `json:"dst"`
+	Gateway string `json:"gateway"`
+	Dev     string `json:"dev"`
+	Metric  int    `json:"metric"`
+	PrefSrc string `json:"prefsrc"`
+}
+
+type ipRuleEntry struct {
+	Priority int    `json:"priority"`
+	Src      string `json:"src"`
+	SrcLen   int    `json:"srclen"`
+	Table    string `json:"table"`
+}
+
+type ipNeighEntry struct {
+	Dst    string `json:"dst"`
+	Dev    string `json:"dev"`
+	LLAddr string `json:"lladdr"`
+}
+
+func readDefaultRoutes(v6 bool) map[string]ipRouteEntry {
+	args := []string{"-j", "-4", "route", "show", "table", "main"}
+	if v6 {
+		args = []string{"-j", "-6", "route", "show", "table", "main"}
+	}
+	out, err := exec.Command("ip", args...).Output()
+	if err != nil {
+		return nil
+	}
+	var entries []ipRouteEntry
+	if json.Unmarshal(out, &entries) != nil {
+		return nil
+	}
+	best := map[string]ipRouteEntry{}
+	for _, e := range entries {
+		if e.Dst != "default" || e.Dev == "" || e.Gateway == "" {
+			continue
+		}
+		if prev, ok := best[e.Dev]; !ok || e.Metric < prev.Metric {
+			best[e.Dev] = e
+		}
+	}
+	return best
+}
+
+func readNeighbors() map[string]string {
+	out, err := exec.Command("ip", "-j", "neigh", "show").Output()
+	if err != nil {
+		return nil
+	}
+	var entries []ipNeighEntry
+	if json.Unmarshal(out, &entries) != nil {
+		return nil
+	}
+	res := map[string]string{}
+	for _, e := range entries {
+		if e.Dev != "" && e.Dst != "" && e.LLAddr != "" {
+			res[e.Dev+"|"+e.Dst] = strings.ToLower(e.LLAddr)
+		}
+	}
+	return res
+}
+
+func readGlobalAddrs(dev string) (ip4, subnet4, ip6, prefix6 string) {
+	iface, err := net.InterfaceByName(dev)
+	if err != nil {
+		return
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil || !ipNet.IP.IsGlobalUnicast() {
+			continue
+		}
+		if v4 := ipNet.IP.To4(); v4 != nil {
+			if ip4 == "" {
+				ip4 = v4.String()
+				ones, _ := ipNet.Mask.Size()
+				netIP := v4.Mask(ipNet.Mask)
+				subnet4 = fmt.Sprintf("%s/%d", netIP.String(), ones)
+			}
+		} else {
+			if ip6 == "" {
+				ip6 = ipNet.IP.String()
+				ones, _ := ipNet.Mask.Size()
+				netIP := ipNet.IP.Mask(ipNet.Mask)
+				prefix6 = fmt.Sprintf("%s/%d", netIP.String(), ones)
+			}
+		}
+	}
+	return
+}
+
+func assignTableIDs(devs []string) map[string]int {
+	sorted := append([]string(nil), devs...)
+	sort.Strings(sorted)
+	used := map[int]bool{}
+	res := map[string]int{}
+	for _, dev := range sorted {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(dev))
+		tid := 201 + int(h.Sum32()%45)
+		for used[tid] {
+			tid++
+			if tid > 249 {
+				tid = 201
+			}
+		}
+		used[tid] = true
+		res[dev] = tid
+	}
+	return res
+}
+
+func hasKernelPolicyRoute(v6 bool, dev, srcMatch, gw string, tableID int) bool {
+	if srcMatch == "" || gw == "" {
+		return true
+	}
+	tableStr := strconv.Itoa(tableID)
+	ruleArgs := []string{"-j", "-4", "rule", "show"}
+	routeArgs := []string{"-j", "-4", "route", "show", "table", tableStr}
+	if v6 {
+		ruleArgs = []string{"-j", "-6", "rule", "show"}
+		routeArgs = []string{"-j", "-6", "route", "show", "table", tableStr}
+	}
+	ruleOut, err := exec.Command("ip", ruleArgs...).Output()
+	if err != nil {
+		return false
+	}
+	var rules []ipRuleEntry
+	if json.Unmarshal(ruleOut, &rules) != nil {
+		return false
+	}
+	wantSrc := srcMatch
+	wantLen := 0
+	if pfx, err := netip.ParsePrefix(srcMatch); err == nil {
+		wantSrc = pfx.Addr().String()
+		wantLen = pfx.Bits()
+	}
+	ruleFound := false
+	for _, r := range rules {
+		if r.Table != tableStr {
+			continue
+		}
+		if r.Src == wantSrc && (wantLen == 0 || r.SrcLen == 0 || r.SrcLen == wantLen) {
+			ruleFound = true
+			break
+		}
+	}
+	if !ruleFound {
+		return false
+	}
+
+	routeOut, err := exec.Command("ip", routeArgs...).Output()
+	if err != nil {
+		return false
+	}
+	var routes []ipRouteEntry
+	if json.Unmarshal(routeOut, &routes) != nil {
+		return false
+	}
+	for _, r := range routes {
+		if r.Dst == "default" && r.Dev == dev && r.Gateway == gw {
+			return true
+		}
+	}
+	return false
+}
+
+func policyHelperPath() string {
+	if envPath := os.Getenv("NEKO_POLICY_HELPER"); envPath != "" && exists(envPath) {
+		return envPath
+	}
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		cand := filepath.Join(filepath.Dir(exe), "nm-policy-route.py")
+		if exists(cand) {
+			return cand
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, cand := range []string{
+			filepath.Join(home, ".local", "lib", "multi-wan-aggregator", "nm-policy-route.py"),
+			filepath.Join(home, ".local", "share", "multi-wan-aggregator", "nm-policy-route.py"),
+			filepath.Join(home, ".local", "bin", "nm-policy-route.py"),
+			filepath.Join(home, "neko-shell", "aggregator", "nm-policy-route.py"),
+		} {
+			if exists(cand) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func hasAnyNekoPolicyRoute(tableID int) bool {
+	if tableID < 201 || tableID > 249 {
+		return false
+	}
+	tableStr := strconv.Itoa(tableID)
+	for _, fam := range []string{"-4", "-6"} {
+		out, err := exec.Command("ip", "-j", fam, "rule", "show").Output()
+		if err != nil {
+			continue
+		}
+		var rules []ipRuleEntry
+		if json.Unmarshal(out, &rules) != nil {
+			continue
+		}
+		for _, r := range rules {
+			if r.Table == tableStr && r.Priority >= 10201 && r.Priority <= 10249 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ensurePolicyRouting(u *Uplink) bool {
+	if u.Interface == "" {
+		return false
+	}
+	v4Needed := u.IPv4 != "" && u.IPv4Gateway != "" && u.IPv4Subnet != ""
+	v6Needed := u.IPv6 != "" && u.IPv6Gateway != "" && u.IPv6Prefix != ""
+	if !v4Needed && !v6Needed {
+		return false
+	}
+
+	v4OK := !v4Needed || hasKernelPolicyRoute(false, u.Interface, u.IPv4, u.IPv4Gateway, u.TableID)
+	v6OK := !v6Needed || hasKernelPolicyRoute(true, u.Interface, u.IPv6Prefix, u.IPv6Gateway, u.TableID)
+	if v4OK && v6OK {
+		return true
+	}
+
+	helper := policyHelperPath()
+	if helper == "" {
+		log.Printf("[uplinks] policy helper nm-policy-route.py not found; skipping policy routing on %s", u.Interface)
+		return false
+	}
+
+	args := []string{helper, "apply", "--iface", u.Interface, "--table", strconv.Itoa(u.TableID)}
+	if v4Needed {
+		args = append(args, "--v4-ip", u.IPv4, "--v4-subnet", u.IPv4Subnet, "--v4-gw", u.IPv4Gateway)
+	}
+	if v6Needed {
+		args = append(args, "--v6-prefix", u.IPv6Prefix, "--v6-gw", u.IPv6Gateway)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "python3", args...).CombinedOutput(); err != nil {
+		log.Printf("[uplinks] in-memory policy routing apply on %s failed: %v (%s)", u.Interface, err, strings.TrimSpace(string(out)))
+		return false
+	}
+	log.Printf("[uplinks] installed in-memory source policy routing on %s (table %d, v4=%v, v6=%v)", u.Interface, u.TableID, v4Needed, v6Needed)
+	// Wait up to 2.5s for NetworkManager to finish committing both IPv4 and IPv6
+	// table routes into the kernel before probing reachability.
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		ready4 := !v4Needed || hasKernelPolicyRoute(false, u.Interface, u.IPv4, u.IPv4Gateway, u.TableID)
+		ready6 := !v6Needed || hasKernelPolicyRoute(true, u.Interface, u.IPv6Prefix, u.IPv6Gateway, u.TableID)
+		if ready4 && ready6 {
+			return true
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return true
+}
+
+func clearPolicyRouting(u *Uplink) {
+	if u.Interface == "" || !hasAnyNekoPolicyRoute(u.TableID) {
+		return
+	}
+	helper := policyHelperPath()
+	if helper == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "python3", helper, "clear", "--iface", u.Interface).CombinedOutput(); err != nil {
+		log.Printf("[uplinks] clear in-memory policy routing on %s failed: %v (%s)", u.Interface, err, strings.TrimSpace(string(out)))
+		return
+	}
+	log.Printf("[uplinks] cleared in-memory source policy routing on %s (table %d)", u.Interface, u.TableID)
+}
+
+func (m *UplinkManager) ScrubSavedPolicyRoutes() {
+	helper := policyHelperPath()
+	if helper == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "python3", helper, "scrub-saved").CombinedOutput()
+	if err != nil {
+		log.Printf("[uplinks] scrub-saved error: %v (%s)", err, strings.TrimSpace(string(out)))
+		return
+	}
+	if msg := strings.TrimSpace(string(out)); msg != "" {
+		log.Printf("[uplinks] %s", msg)
+	}
+}
+
+func (m *UplinkManager) ClearAllPolicyRoutes() {
+	for _, u := range m.Snapshot() {
+		clearPolicyRouting(u)
+	}
+}
+
+func sameLocalLAN(a, b *Uplink) bool {
+	if a.IPv4Subnet != "" && a.IPv4Subnet == b.IPv4Subnet {
+		return true
+	}
+	if a.IPv6Prefix != "" && a.IPv6Prefix == b.IPv6Prefix {
+		return true
+	}
+	if a.GatewayMAC != "" && a.GatewayMAC == b.GatewayMAC {
+		return true
+	}
+	return false
+}
+
+// selectPolicyRoutingTargets returns the set of interfaces that genuinely need
+// in-memory per-uplink source policy tables (only when 2+ independent, enabled,
+// non-same-LAN uplinks are eligible to aggregate). Single uplinks and same-LAN
+// duplicates never trigger Device.Reapply.
+func selectPolicyRoutingTargets(discovered []*Uplink, store *ConfigStore) map[string]bool {
+	cfg := store.Get()
+	if !cfg.Enabled || len(discovered) < 2 {
+		return nil
+	}
+	nonWifiCandidates := 0
+	for _, u := range discovered {
+		if u.Kind != KindWiFi && u.Enabled && !u.BudgetExceeded {
+			nonWifiCandidates++
+		}
+	}
+	var kept []*Uplink
+	for _, u := range discovered {
+		if !u.Enabled || u.BudgetExceeded {
+			continue
+		}
+		if u.Kind == KindWiFi && !cfg.IncludeWifi && nonWifiCandidates > 0 {
+			continue
+		}
+		dup := false
+		if !store.UplinkPolicy(u.Interface).ForceIndependent {
+			for _, prev := range kept {
+				if sameLocalLAN(prev, u) {
+					dup = true
+					break
+				}
+			}
+		}
+		if dup {
+			continue
+		}
+		kept = append(kept, u)
+	}
+	if len(kept) < 2 {
+		return nil
+	}
+	targets := make(map[string]bool, len(kept))
+	for _, u := range kept {
+		targets[u.Interface] = true
+	}
+	return targets
+}
+
+func probeFamily(ctx context.Context, network, localIP string) (ok bool, publicIP string, latencyMs float64) {
+	if localIP == "" {
+		return false, "", 0
+	}
+	ip := net.ParseIP(localIP)
+	if ip == nil {
+		return false, "", 0
+	}
+	dialer := &net.Dialer{
+		Timeout:   2 * time.Second,
+		LocalAddr: &net.TCPAddr{IP: ip},
+	}
+	transport := &http.Transport{
+		DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(dctx, network, addr)
+		},
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   2500 * time.Millisecond,
+	}
+
+	var endpoints []string
+	if network == "tcp6" {
+		endpoints = []string{
+			"https://[2606:4700:4700::1111]/cdn-cgi/trace",
+			"https://[2606:4700:4700::1001]/cdn-cgi/trace",
+		}
+	} else {
+		endpoints = []string{
+			"https://1.1.1.1/cdn-cgi/trace",
+			"https://1.0.0.1/cdn-cgi/trace",
+		}
+	}
+	for _, ep := range endpoints {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("User-Agent", "neko-aggregate/1.0")
+		start := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			continue
+		}
+		elapsed := float64(time.Since(start).Microseconds()) / 1000.0
+		text := strings.TrimSpace(string(body))
+		if strings.Contains(ep, "cdn-cgi/trace") {
+			for _, line := range strings.Split(text, "\n") {
+				if strings.HasPrefix(line, "ip=") {
+					return true, strings.TrimSpace(strings.TrimPrefix(line, "ip=")), elapsed
+				}
+			}
+			return true, "", elapsed
+		}
+		if net.ParseIP(text) != nil {
+			return true, text, elapsed
+		}
+	}
+	return false, "", 0
+}
+
+func (m *UplinkManager) Sync(ctx context.Context, forceProbe bool) error {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
+	conns, err := discoverNMActive()
+	if err != nil {
+		return err
+	}
+	def4 := readDefaultRoutes(false)
+	def6 := readDefaultRoutes(true)
+	neighs := readNeighbors()
+
+	devs := make([]string, 0, len(conns))
+	for _, c := range conns {
+		devs = append(devs, c.Device)
+	}
+	tids := assignTableIDs(devs)
+
+	m.mu.RLock()
+	prevMap := make(map[string]*Uplink, len(m.uplinks))
+	for k, v := range m.uplinks {
+		cp := *v
+		prevMap[k] = &cp
+	}
+	m.mu.RUnlock()
+
+	discovered := make([]*Uplink, 0, len(conns))
+	for _, c := range conns {
+		ip4, subnet4, ip6, prefix6 := readGlobalAddrs(c.Device)
+		r4, has4 := def4[c.Device]
+		r6, has6 := def6[c.Device]
+		if !has4 && !has6 {
+			continue
+		}
+		driver := detectDriver(c.Device)
+		label, kind := detectFriendlyLabel(c.Device, c.Type, c.Name, driver)
+		metric := 99999
+		if has4 && r4.Metric < metric {
+			metric = r4.Metric
+		}
+		if has6 && r6.Metric < metric {
+			metric = r6.Metric
+		}
+		gwMAC := ""
+		if has4 {
+			gwMAC = neighs[c.Device+"|"+r4.Gateway]
+		}
+		if gwMAC == "" && has6 {
+			gwMAC = neighs[c.Device+"|"+r6.Gateway]
+		}
+
+		policy := m.store.UplinkPolicy(c.Device)
+		enabled := true
+		if policy.Enabled != nil {
+			enabled = *policy.Enabled
+		}
+		dailyBytes := m.store.GetDailyUsage(c.Device)
+
+		u := &Uplink{
+			Interface:      c.Device,
+			ConnectionName: c.Name,
+			ConnectionUUID: c.UUID,
+			Label:          label,
+			Kind:           kind,
+			Driver:         driver,
+			TableID:        tids[c.Device],
+			Metric:         metric,
+			IPv4:           ip4,
+			IPv4Subnet:     subnet4,
+			IPv4Gateway:    r4.Gateway,
+			IPv6:           ip6,
+			IPv6Prefix:     prefix6,
+			IPv6Gateway:    r6.Gateway,
+			GatewayMAC:     gwMAC,
+			Enabled:        enabled,
+			SpeedLimitMBps: policy.SpeedLimitMBps,
+			DailyBudgetGB:  policy.DailyBudgetGB,
+			DailyBytes:     dailyBytes,
+			BudgetExceeded: policy.DailyBudgetGB > 0 && float64(dailyBytes) >= policy.DailyBudgetGB*1024*1024*1024,
+		}
+		if prev, ok := prevMap[c.Device]; ok {
+			u.SessionBytes = prev.SessionBytes
+			u.RxBytesPerSec = prev.RxBytesPerSec
+			u.TxBytesPerSec = prev.TxBytesPerSec
+			u.EwmaBytesPerSec = prev.EwmaBytesPerSec
+			// Keep previous probe results if IPs did not change and not forced
+			if !forceProbe && prev.IPv4 == u.IPv4 && prev.IPv6 == u.IPv6 && time.Since(time.UnixMilli(prev.LastProbeAt)) < 50*time.Second {
+				u.V4Healthy = prev.V4Healthy
+				u.V6Healthy = prev.V6Healthy
+				u.V4PublicIP = prev.V4PublicIP
+				u.V6PublicIP = prev.V6PublicIP
+				u.V4LatencyMs = prev.V4LatencyMs
+				u.V6LatencyMs = prev.V6LatencyMs
+				u.LastProbeAt = prev.LastProbeAt
+			}
+		}
+		discovered = append(discovered, u)
+	}
+
+	// Sort deterministically: Ethernet first, then lowest metric, then interface name
+	sort.Slice(discovered, func(i, j int) bool {
+		if (discovered[i].Kind == KindEthernet) != (discovered[j].Kind == KindEthernet) {
+			return discovered[i].Kind == KindEthernet
+		}
+		if discovered[i].Metric != discovered[j].Metric {
+			return discovered[i].Metric < discovered[j].Metric
+		}
+		return discovered[i].Interface < discovered[j].Interface
+	})
+
+	// Only install pure in-memory policy routing when 2+ truly independent,
+	// eligible uplinks are active. Single uplinks and same-LAN duplicates stay
+	// on stock table main (and any leftover in-memory policy rules are cleared).
+	policyTargets := selectPolicyRoutingTargets(discovered, m.store)
+	if len(policyTargets) >= 2 {
+		for _, u := range discovered {
+			if policyTargets[u.Interface] {
+				u.PolicyRouted = ensurePolicyRouting(u)
+			} else {
+				clearPolicyRouting(u)
+				u.PolicyRouted = false
+			}
+		}
+	} else {
+		for _, u := range discovered {
+			clearPolicyRouting(u)
+			u.PolicyRouted = true
+		}
+	}
+
+	// Probe uplinks in parallel if needed
+	var wg sync.WaitGroup
+	for _, u := range discovered {
+		if u.LastProbeAt != 0 && !forceProbe {
+			continue
+		}
+		wg.Add(1)
+		go func(up *Uplink) {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			var pwg sync.WaitGroup
+			if up.IPv4 != "" && up.IPv4Gateway != "" {
+				pwg.Add(1)
+				go func() {
+					defer pwg.Done()
+					up.V4Healthy, up.V4PublicIP, up.V4LatencyMs = probeFamily(pctx, "tcp4", up.IPv4)
+				}()
+			}
+			if up.IPv6 != "" && up.IPv6Gateway != "" {
+				pwg.Add(1)
+				go func() {
+					defer pwg.Done()
+					up.V6Healthy, up.V6PublicIP, up.V6LatencyMs = probeFamily(pctx, "tcp6", up.IPv6)
+				}()
+			}
+			pwg.Wait()
+			up.LastProbeAt = nowMillis()
+		}(u)
+	}
+	wg.Wait()
+
+	// Deduplicate uplinks that share the exact same upstream WAN/LAN router
+	deduplicateUplinks(discovered, m.store)
+
+	// Decide active eligibility
+	cfg := m.store.Get()
+	// Count non-Wi-Fi healthy independent uplinks so if Wi-Fi is the ONLY link
+	// on the device, turning off IncludeWifi still leaves Wi-Fi usable as fallback.
+	nonWifiHealthy := 0
+	for _, u := range discovered {
+		if u.Kind != KindWiFi && u.Healthy() && u.Enabled && u.DuplicateOf == "" && !u.BudgetExceeded {
+			nonWifiHealthy++
+		}
+	}
+	for _, u := range discovered {
+		switch {
+		case !u.Healthy():
+			u.Active = false
+			u.StatusReason = "No internet reachability"
+		case !u.Enabled:
+			u.Active = false
+			u.StatusReason = "Disabled by user"
+		case u.DuplicateOf != "":
+			u.Active = false
+			u.StatusReason = "Same network as " + u.DuplicateOf
+		case u.Kind == KindWiFi && !cfg.IncludeWifi && nonWifiHealthy > 0:
+			u.Active = false
+			u.StatusReason = "Wi-Fi excluded from mix"
+		case u.BudgetExceeded:
+			u.Active = false
+			u.StatusReason = "Daily data budget reached"
+		case !cfg.Enabled:
+			u.Active = false
+			u.StatusReason = "Aggregation paused"
+		default:
+			u.Active = true
+			u.StatusReason = ""
+		}
+	}
+
+	changed := uplinksChanged(prevMap, discovered)
+
+	m.mu.Lock()
+	m.uplinks = make(map[string]*Uplink, len(discovered))
+	for _, u := range discovered {
+		if curSess, ok := m.sessionUse[u.Interface]; ok {
+			u.SessionBytes = curSess
+		}
+		if curEwma, ok := m.ewma[u.Interface]; ok {
+			u.EwmaBytesPerSec = curEwma
+		}
+		m.uplinks[u.Interface] = u
+	}
+	m.ordered = discovered
+	m.mu.Unlock()
+
+	if changed || forceProbe {
+		m.notifyListeners()
+	}
+	return nil
+}
+
+func deduplicateUplinks(uplinks []*Uplink, store *ConfigStore) {
+	for i := 0; i < len(uplinks); i++ {
+		u := uplinks[i]
+		u.DuplicateOf = ""
+		if !u.Healthy() {
+			continue
+		}
+		if store.UplinkPolicy(u.Interface).ForceIndependent {
+			continue
+		}
+		for j := 0; j < i; j++ {
+			prev := uplinks[j]
+			if !prev.Healthy() || prev.DuplicateOf != "" {
+				continue
+			}
+			if sameUpstreamWAN(prev, u) {
+				u.DuplicateOf = prev.Interface
+				break
+			}
+		}
+	}
+}
+
+func sameUpstreamWAN(a, b *Uplink) bool {
+	// Same local IPv4 subnet or same IPv6 /64 prefix or same gateway MAC => same router
+	if a.IPv4Subnet != "" && a.IPv4Subnet == b.IPv4Subnet {
+		return true
+	}
+	if a.IPv6Prefix != "" && a.IPv6Prefix == b.IPv6Prefix {
+		return true
+	}
+	if a.GatewayMAC != "" && a.GatewayMAC == b.GatewayMAC {
+		return true
+	}
+	// Same public IPv4 on non-cellular links (e.g. Ethernet + Wi-Fi on same ISP router)
+	// Two separate USB-tethered phones on the same mobile carrier may share a CGNAT IPv4
+	// while still having two independent cellular modems, so only dedup USB tethers if
+	// they ALSO share the same IPv6 prefix or gateway MAC (already checked above).
+	if a.V4Healthy && b.V4Healthy && a.V4PublicIP != "" && a.V4PublicIP == b.V4PublicIP {
+		if a.Kind == KindUSBTether && b.Kind == KindUSBTether {
+			return false
+		}
+		if a.V6Healthy && b.V6Healthy && a.IPv6Prefix != "" && b.IPv6Prefix != "" && a.IPv6Prefix != b.IPv6Prefix {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func uplinksChanged(prev map[string]*Uplink, next []*Uplink) bool {
+	if len(prev) != len(next) {
+		return true
+	}
+	for _, u := range next {
+		p, ok := prev[u.Interface]
+		if !ok {
+			return true
+		}
+		if p.Active != u.Active || p.Enabled != u.Enabled || p.V4Healthy != u.V4Healthy ||
+			p.V6Healthy != u.V6Healthy || p.IPv4 != u.IPv4 || p.IPv6 != u.IPv6 ||
+			p.DuplicateOf != u.DuplicateOf || p.BudgetExceeded != u.BudgetExceeded {
+			return true
+		}
+	}
+	return false
+}
+
+// WatchNM runs an event-driven `nmcli monitor` loop (0% idle CPU) and re-syncs
+// uplinks whenever NetworkManager reports interface state or IP changes.
+func (m *UplinkManager) WatchNM(ctx context.Context) {
+	trigger := make(chan struct{}, 1)
+	go func() {
+		var debounce *time.Timer
+		var debounceCh <-chan time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-trigger:
+				if debounce == nil {
+					debounce = time.NewTimer(600 * time.Millisecond)
+					debounceCh = debounce.C
+				} else {
+					debounce.Reset(600 * time.Millisecond)
+				}
+			case <-debounceCh:
+				debounce = nil
+				debounceCh = nil
+				if err := m.Sync(ctx, true); err != nil {
+					log.Printf("[uplinks] sync error: %v", err)
+				}
+			}
+		}
+	}()
+
+	// Gentle background health re-probe when 2+ uplinks are connected, OR when a
+	// connected uplink gained a new IPv4/IPv6 address (e.g. post-RA/DHCP) or has
+	// an assigned address family that previously probed unhealthy.
+	go func() {
+		ticker := time.NewTicker(45 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				snap := m.Snapshot()
+				needProbe := len(snap) >= 2
+				if !needProbe {
+					for _, u := range snap {
+						cur4, _, cur6, _ := readGlobalAddrs(u.Interface)
+						if cur4 != u.IPv4 || cur6 != u.IPv6 ||
+							(u.IPv4 != "" && u.IPv4Gateway != "" && !u.V4Healthy) ||
+							(u.IPv6 != "" && u.IPv6Gateway != "" && !u.V6Healthy) {
+							needProbe = true
+							break
+						}
+					}
+				}
+				if needProbe {
+					_ = m.Sync(ctx, true)
+				}
+			}
+		}
+	}()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cmd := exec.CommandContext(ctx, "nmcli", "monitor")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if err := cmd.Start(); err != nil {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.Contains(line, ": connected") ||
+				strings.Contains(line, ": disconnected") ||
+				strings.Contains(line, ": unavailable") ||
+				strings.Contains(line, "using connection") ||
+				strings.Contains(line, "primary connection") ||
+				strings.Contains(line, "Connectivity is now") ||
+				strings.Contains(line, "NetworkManager is running") {
+				select {
+				case trigger <- struct{}{}:
+				default:
+				}
+			}
+		}
+		_ = cmd.Wait()
+		if ctx.Err() != nil {
+			return
+		}
+		time.Sleep(2 * time.Second)
+		select {
+		case trigger <- struct{}{}:
+		default:
+		}
+	}
+}
