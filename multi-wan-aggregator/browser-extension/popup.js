@@ -23,7 +23,7 @@ async function api(path, method = "GET", body = null) {
 }
 
 async function renderPrefs() {
-  const prefs = await browser.storage.local.get({ autoIntercept: true, interceptSingleLink: false });
+  const prefs = await browser.storage.local.get({ autoIntercept: true, interceptSingleLink: true });
   const interceptBtn = document.getElementById("interceptBtn");
   const singleBtn = document.getElementById("singleBtn");
   interceptBtn.textContent = `Auto-Intercept: ${prefs.autoIntercept ? "ON" : "OFF"}`;
@@ -122,7 +122,7 @@ document.getElementById("interceptBtn").onclick = async () => {
 };
 
 document.getElementById("singleBtn").onclick = async () => {
-  const p = await browser.storage.local.get({ interceptSingleLink: false });
+  const p = await browser.storage.local.get({ interceptSingleLink: true });
   await browser.storage.local.set({ interceptSingleLink: !p.interceptSingleLink });
   refresh();
 };

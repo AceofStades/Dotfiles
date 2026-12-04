@@ -392,8 +392,9 @@ func (d *MultiDialer) CanReachHost(ctx context.Context, u *Uplink, host string) 
 	return false
 }
 
-// isLocalOrPrivateTarget returns true for loopback, link-local, or RFC1918/ULA
-// LAN targets so local servers, routers, and printers always dial directly.
+// isLocalOrPrivateTarget returns true for loopback, link-local, RFC1918/ULA, or
+// CGNAT (100.64.0.0/10, e.g. Tailscale) targets so local servers, routers, and
+// mesh peers always dial directly.
 func isLocalOrPrivateTarget(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".localhost") {
@@ -403,28 +404,44 @@ func isLocalOrPrivateTarget(host string) bool {
 	if ip == nil {
 		return false
 	}
+	if v4 := ip.To4(); v4 != nil {
+		// CGNAT / Tailscale 100.64.0.0/10
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
 }
 
 // isBulkDownloadHost classifies CDN, mirror, package-registry, game-content,
-// video, and file-hosting domains that benefit from full multi-uplink striping
-// in desktop auto-proxy mode, while leaving auth/banking/chat sites sticky per host.
+// model-hub, video, and file-hosting domains that benefit from multi-uplink
+// striping in desktop auto-proxy mode, while leaving auth/banking/chat sticky.
 func isBulkDownloadHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	patterns := []string{
-		"cdn", "mirror", "download", "dl.", "files.", "file.", "release",
+		"cdn", "mirror", "mirrors.", "cache.", "artifacts.",
+		"download", "dl.", "files.", "file.", "release",
 		"storage", "blob", "bucket", "object", "assets", "static", "media",
-		"s3.", ".s3-", "r2.", "cloudfront.net", "fastly.net", "akamaized.net",
-		"akamaihd.net", "edgecastcdn.net", "azureedge.net", "bunnycdn",
-		"flathub.org", "flatpak", "pkgbuild.com", "archlinux", "niranjan.co",
-		"albony.in", "nxtgen.com", "cicku.me", "kernel.org", "debian.org",
-		"ubuntu.com", "fedoraproject.org", "github.com", "githubusercontent.com",
-		"gitlab.com", "sourceforge.net", "archive.org", "huggingface.co",
+		"s3.", ".s3-", "amazonaws.com", "r2.", "cloudflarestorage.com",
+		"storage.googleapis.com", "blob.core.windows.net",
+		"cloudfront.net", "fastly.net", "akamaized.net", "akamaihd.net",
+		"akamaitechnologies.com", "edgecastcdn.net", "azureedge.net", "bunnycdn",
+		"jsdelivr.net", "unpkg.com",
+		"flathub.org", "flatpak", "pkgbuild.com", "archlinux", "aur.archlinux.org",
+		"niranjan.co", "albony.in", "nxtgen.com", "cicku.me",
+		"kernel.org", "debian.org", "ubuntu.com", "fedoraproject.org",
+		"github.com", "githubusercontent.com", "gitlab.com", "sourceforge.net", "archive.org",
+		"huggingface.co", "hf.co", "xethub", "ollama.com", "ollama.ai",
+		"civitai.com", "modelscope", "kaggle.com",
 		"pypi.org", "pythonhosted.org", "npmjs.org", "crates.io", "proxy.golang.org",
 		"docker.io", "docker.com", "ghcr.io", "gcr.io", "quay.io",
-		"steamcontent.com", "steampowered.com", "epicgames.com", "rbxcdn.com",
-		"googlevideo.com", "googleusercontent.com", "gvt1.com", "speed.cloudflare.com",
-		"nflxvideo.net", "mediafire.com", "mega.nz", "pixeldrain.com", "gofile.io",
+		"steamcontent.com", "steampowered.com", "steamstatic.com", "epicgames.com",
+		"rbxcdn.com", "itch.io", "nexusmods.com", "modrinth.com", "curseforge.com",
+		"googlevideo.com", "googleusercontent.com", "gvt1.com", "gvt2.com",
+		"dl.google.com", "drive.usercontent.google.com", "dropboxusercontent.com",
+		"speed.cloudflare.com", "nflxvideo.net", "vimeocdn.com", "ttvnw.net",
+		"fbcdn.net", "twimg.com", "discordapp.net", "discord.media",
+		"mediafire.com", "mega.nz", "pixeldrain.com", "gofile.io",
 		"1fichier.com", "hetzner.com", "digitaloceanspaces.com",
 	}
 	for _, p := range patterns {
@@ -452,8 +469,8 @@ func (d *MultiDialer) DialBalanced(ctx context.Context, addr string, sticky bool
 		return conn, nil, noop, err
 	}
 	uplinks := d.mgr.ActiveUplinks()
-	if len(uplinks) == 0 {
-		// Fall back to default OS dialer if daemon hasn't discovered any active uplink
+	if len(uplinks) <= 1 {
+		// Single uplink or paused: zero-overhead OS default pass-through (main Ethernet / VPN)
 		nd := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 		conn, err := nd.DialContext(ctx, "tcp", addr)
 		return conn, nil, noop, err

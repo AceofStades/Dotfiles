@@ -42,6 +42,9 @@ type UplinkManager struct {
 	activeConns map[string]*atomic.Int64
 	listeners   []chan struct{}
 	syncMu      sync.Mutex
+	ecmpMu      sync.Mutex
+	lastECMPSig string
+	ecmpWarned  bool
 	onChange    func()
 }
 
@@ -695,6 +698,7 @@ func (m *UplinkManager) ScrubSavedPolicyRoutes() {
 }
 
 func (m *UplinkManager) ClearAllPolicyRoutes() {
+	m.ClearECMP()
 	for _, u := range m.Snapshot() {
 		clearPolicyRouting(u)
 	}
@@ -1048,6 +1052,8 @@ func (m *UplinkManager) Sync(ctx context.Context, forceProbe bool) error {
 	m.ordered = discovered
 	m.mu.Unlock()
 
+	m.SyncECMP(discovered)
+
 	if changed || forceProbe {
 		m.notifyListeners()
 	}
@@ -1154,7 +1160,7 @@ func (m *UplinkManager) WatchNM(ctx context.Context) {
 	// connected uplink gained a new IPv4/IPv6 address (e.g. post-RA/DHCP) or has
 	// an assigned address family that previously probed unhealthy.
 	go func() {
-		ticker := time.NewTicker(45 * time.Second)
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {

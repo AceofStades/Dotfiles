@@ -1,0 +1,42 @@
+#!/bin/bash
+
+# neko:summary=Failsafe cleanup if neko-aggregated exits abnormally
+# neko:group=network
+# neko:name=aggregate-cleanup
+# neko:hidden=true
+# neko:args=
+
+set -u
+
+rt="${XDG_RUNTIME_DIR:-/tmp}/neko"
+pid_file="$rt/aggregate.pid"
+state_file="$rt/aggregate.json"
+env_file="$rt/aggregate.env"
+
+if [[ -r $pid_file ]]; then
+  pid=$(< "$pid_file")
+  if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    exit 0
+  fi
+fi
+
+if command -v gsettings >/dev/null 2>&1; then
+  proxy_mode=$(gsettings get org.gnome.system.proxy mode 2>/dev/null || true)
+  proxy_port=$(gsettings get org.gnome.system.proxy.http port 2>/dev/null || true)
+  if [[ $proxy_mode == "'manual'" && $proxy_port == "17424" ]]; then
+    gsettings set org.gnome.system.proxy mode none >/dev/null 2>&1 || true
+  fi
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user unset-environment \
+    HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy >/dev/null 2>&1 || true
+fi
+
+ecmp_helper="${NEKO_ECMP_HELPER:-/usr/local/libexec/neko-ecmp-route}"
+if [[ -x $ecmp_helper ]]; then
+  "$ecmp_helper" clear >/dev/null 2>&1 || true
+fi
+
+rm -f "$state_file" "$pid_file" "$env_file"
+exit 0

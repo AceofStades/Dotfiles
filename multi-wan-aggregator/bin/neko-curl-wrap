@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# neko:summary=Auto-split interactive curl file downloads across all active network connections
+# neko:summary=Auto-split curl file downloads and proxy all curl calls via Neko Multi-Link
 # neko:group=network
 # neko:name=curl-wrap
 # neko:hidden=true
@@ -8,23 +8,99 @@
 
 set -u
 
-# Only intercept interactive terminal file downloads when Multi-Link is actively aggregating 2+ links.
-state_file="${XDG_RUNTIME_DIR:-/tmp}/neko/aggregate.json"
-if [[ ! -t 1 || ! -r $state_file ]]; then
-  exec /usr/bin/curl "$@"
-fi
-content=$(< "$state_file")
-if [[ $content != *'"aggregating":true'* ]]; then
+if [[ ${NEKO_CURL_RAW:-0} == 1 ]]; then
   exec /usr/bin/curl "$@"
 fi
 
-# Strictly parse args: only accelerate simple GET file downloads (-O / -o <file>) with a single http(s) URL.
+rt_dir="${XDG_RUNTIME_DIR:-/tmp}/neko"
+pid_file="$rt_dir/aggregate.pid"
+state_file="$rt_dir/aggregate.json"
+
+if [[ ! -r $pid_file || ! -r $state_file ]]; then
+  exec /usr/bin/curl "$@"
+fi
+daemon_pid=$(< "$pid_file")
+if [[ ! $daemon_pid =~ ^[0-9]+$ ]] || ! kill -0 "$daemon_pid" 2>/dev/null; then
+  exec /usr/bin/curl "$@"
+fi
+content=$(< "$state_file")
+if [[ $content != *'"enabled":true,"includeWifi":'* ]]; then
+  exec /usr/bin/curl "$@"
+fi
+
+is_local_url() {
+  local u="$1"
+  local host="${u#*://}"
+  host="${host%%/*}"
+  host="${host##*@}"
+  if [[ $host == \[* ]]; then
+    host="${host#\[}"
+    host="${host%%\]*}"
+  else
+    host="${host%%:*}"
+  fi
+  local lh="${host,,}"
+  case "$lh" in
+    "" | localhost | *.local | *.localhost | ::1 | 127.* | 10.* | 192.168.*)
+      return 0
+      ;;
+    172.1[6-9].* | 172.2[0-9].* | 172.3[0-1].*)
+      return 0
+      ;;
+    100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+inject_proxy_and_exec() {
+  if (( has_explicit_proxy_or_iface == 1 )) || [[ -z $first_url ]] || is_local_url "$first_url"; then
+    exec /usr/bin/curl "$@"
+  fi
+  if [[ -n ${HTTP_PROXY:-} || -n ${http_proxy:-} || -n ${ALL_PROXY:-} ]]; then
+    exec /usr/bin/curl "$@"
+  fi
+  local np="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
+  if [[ $content == *'"aggregating":true'* ]]; then
+    exec env \
+      HTTP_PROXY="http://127.0.0.1:17421" \
+      HTTPS_PROXY="http://127.0.0.1:17421" \
+      ALL_PROXY="socks5h://127.0.0.1:17422" \
+      http_proxy="http://127.0.0.1:17421" \
+      https_proxy="http://127.0.0.1:17421" \
+      all_proxy="socks5h://127.0.0.1:17422" \
+      NO_PROXY="$np" \
+      no_proxy="$np" \
+      /usr/bin/curl "$@"
+  else
+    exec env \
+      HTTP_PROXY="http://127.0.0.1:17424" \
+      HTTPS_PROXY="http://127.0.0.1:17424" \
+      ALL_PROXY="socks5h://127.0.0.1:17423" \
+      http_proxy="http://127.0.0.1:17424" \
+      https_proxy="http://127.0.0.1:17424" \
+      all_proxy="socks5h://127.0.0.1:17423" \
+      NO_PROXY="$np" \
+      no_proxy="$np" \
+      /usr/bin/curl "$@"
+  fi
+}
+
+# Strictly parse args: accelerate clean GET file downloads (-O / -o <file>) via
+# neko-aggregate download (supports single-link hot-plug + multi-WAN chunking),
+# and proxy everything else cleanly via inject_proxy_and_exec.
 remote_name=0
+resume_partial=0
+silent=0
 out_path=""
 url=""
+first_url=""
 headers=()
 skip_next=0
 next_kind=""
+unsafe_for_chunker=0
+has_explicit_proxy_or_iface=0
 
 for arg in "$@"; do
   if (( skip_next == 1 )); then
@@ -33,6 +109,14 @@ for arg in "$@"; do
       hdr) headers+=(-H "$arg") ;;
       ua)  headers+=(-H "User-Agent: $arg") ;;
       ref) headers+=(-H "Referer: $arg") ;;
+      cont)
+        if [[ $arg != "-" ]]; then
+          unsafe_for_chunker=1
+        else
+          resume_partial=1
+        fi
+        ;;
+      ignore) ;;
     esac
     skip_next=0
     next_kind=""
@@ -47,34 +131,71 @@ for arg in "$@"; do
       skip_next=1
       next_kind="out"
       ;;
+    --output=*)
+      out_path="${arg#--output=}"
+      ;;
     -H | --header)
       skip_next=1
       next_kind="hdr"
+      ;;
+    --header=*)
+      headers+=(-H "${arg#--header=}")
       ;;
     -A | --user-agent)
       skip_next=1
       next_kind="ua"
       ;;
+    --user-agent=*)
+      headers+=(-H "User-Agent: ${arg#--user-agent=}")
+      ;;
     -e | --referer)
       skip_next=1
       next_kind="ref"
       ;;
-    -L | --location | -f | --fail | -s | --silent | -S | --show-error | -# | --progress-bar | -C)
-      # Allowed common flags; note -C takes an arg ("-"), handle below if separate
-      if [[ $arg == "-C" ]]; then
-        skip_next=1
-        next_kind="ignore"
-      fi
+    --referer=*)
+      headers+=(-H "Referer: ${arg#--referer=}")
+      ;;
+    -C | --continue-at)
+      skip_next=1
+      next_kind="cont"
+      ;;
+    -C- | --continue-at=-)
+      resume_partial=1
+      ;;
+    --continue-at=*)
+      unsafe_for_chunker=1
+      ;;
+    --connect-timeout | -m | --max-time | --retry | --retry-delay | --retry-max-time | -Y | --speed-limit | -y | --speed-time)
+      skip_next=1
+      next_kind="ignore"
+      ;;
+    --connect-timeout=* | --max-time=* | --retry=* | --retry-delay=* | --retry-max-time=* | --speed-limit=* | --speed-time=*)
+      ;;
+    -s | --silent)
+      silent=1
+      ;;
+    -L | --location | -f | --fail | -S | --show-error | -# | --progress-bar | \
+    --retry-all-errors | --retry-connrefused | --no-progress-meter | --create-dirs | --globoff | -g)
+      ;;
+    -x | --proxy | --noproxy | --interface | --unix-socket)
+      has_explicit_proxy_or_iface=1
+      unsafe_for_chunker=1
+      skip_next=1
+      next_kind="ignore"
+      ;;
+    --proxy=* | --noproxy=* | --interface=* | --unix-socket=*)
+      has_explicit_proxy_or_iface=1
+      unsafe_for_chunker=1
       ;;
     -[!-]*)
-      # Combined short flags like -LO, -fSLO, -fsSLO
       flags=${arg#-}
       while [[ -n $flags ]]; do
         ch=${flags:0:1}
         flags=${flags:1}
         case "$ch" in
           O) remote_name=1 ;;
-          L | f | s | S | '#') ;;
+          s) silent=1 ;;
+          L | f | S | '#' | g) ;;
           o)
             if [[ -n $flags ]]; then
               out_path="$flags"
@@ -84,51 +205,67 @@ for arg in "$@"; do
               next_kind="out"
             fi
             ;;
+          x)
+            has_explicit_proxy_or_iface=1
+            unsafe_for_chunker=1
+            if [[ -z $flags ]]; then
+              skip_next=1
+              next_kind="ignore"
+            else
+              flags=""
+            fi
+            ;;
           *)
-            exec /usr/bin/curl "$@"
+            unsafe_for_chunker=1
             ;;
         esac
       done
       ;;
     http://* | https://*)
-      if [[ -n $url ]]; then
-        # Multiple URLs -> let real curl handle it
-        exec /usr/bin/curl "$@"
+      if [[ -z $first_url ]]; then
+        first_url="$arg"
       fi
-      url="$arg"
+      if [[ -n $url ]]; then
+        unsafe_for_chunker=1
+      else
+        url="$arg"
+      fi
       ;;
     *)
-      # Any exotic flag, method, data, upload, auth, proxy, or non-http URL -> real curl
-      exec /usr/bin/curl "$@"
+      unsafe_for_chunker=1
       ;;
   esac
 done
 
-if [[ -z $url ]]; then
-  exec /usr/bin/curl "$@"
+if (( unsafe_for_chunker == 1 || has_explicit_proxy_or_iface == 1 )) || [[ -z $url ]] || is_local_url "$url"; then
+  inject_proxy_and_exec "$@"
 fi
 if (( remote_name == 0 )) && [[ -z $out_path ]]; then
-  exec /usr/bin/curl "$@"
+  inject_proxy_and_exec "$@"
 fi
 if [[ $out_path == "-" || $out_path == "/dev/null" ]]; then
-  exec /usr/bin/curl "$@"
+  inject_proxy_and_exec "$@"
 fi
 
-dl_args=("$url")
+dl_args=("$url" --stderr)
 if [[ -n $out_path ]]; then
   dl_args+=(-o "$out_path")
 else
-  # -O saves in current working directory with remote filename
   dl_args+=(-o "$PWD")
+fi
+if (( resume_partial == 1 )); then
+  dl_args+=(--resume-partial)
+fi
+if (( silent == 1 )); then
+  dl_args+=(-q)
 fi
 if (( ${#headers[@]} > 0 )); then
   dl_args+=("${headers[@]}")
 fi
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
-if "$SCRIPT_DIR/neko-aggregate" download "${dl_args[@]}"; then
+if NEKO_CURL_RAW=1 "$SCRIPT_DIR/neko-aggregate" download "${dl_args[@]}"; then
   exit 0
 fi
 
-# Clean fallback to stock curl on any error
 exec /usr/bin/curl "$@"

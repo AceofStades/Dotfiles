@@ -179,12 +179,13 @@ func (p *ProxyServer) handleHTTPForward(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	hostOnly := r.URL.Hostname()
-	// Transparently split plain HTTP GET downloads >= 2 MiB into parallel chunks
-	// across ALL active uplinks whenever aggregating in non-sticky mode!
+	// Transparently split plain HTTP GET downloads into parallel chunks across
+	// active uplinks whenever non-sticky and enabled (also enables live hot-plug
+	// if a second WAN connects mid-download).
 	if !sticky && r.Method == http.MethodGet && r.Header.Get("Range") == "" &&
 		r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == "" &&
 		(!p.dialer.bypassLocal || !isLocalOrPrivateTarget(hostOnly)) &&
-		len(p.mgr.ActiveUplinks()) >= 2 {
+		p.store.Get().Enabled && len(p.mgr.ActiveUplinks()) >= 1 {
 		hdrs := map[string]string{}
 		for k, vals := range r.Header {
 			if len(vals) > 0 {
