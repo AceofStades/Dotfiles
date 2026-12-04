@@ -10,6 +10,9 @@ Restart=always
 RestartSec=1
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=NEKO_AGGREGATE_NO_PROXY=1
+Environment=GOMAXPROCS=4
+Environment=GOGC=50
+Environment=GOMEMLIMIT=48MiB
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy BASH_ENV
 
 [Install]

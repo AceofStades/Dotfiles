@@ -22,9 +22,17 @@ type ProxyServer struct {
 	store    *ConfigStore
 	limiters *LimiterRegistry
 
-	activeConns atomic.Int64
-	listeners   []net.Listener
-	mu          sync.Mutex
+	activeConns     atomic.Int64
+	lastTrafficNano atomic.Int64
+	listeners       []net.Listener
+	mu              sync.Mutex
+}
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
 }
 
 func NewProxyServer(mgr *UplinkManager, dialer *MultiDialer, store *ConfigStore, limiters *LimiterRegistry) *ProxyServer {
@@ -38,6 +46,16 @@ func NewProxyServer(mgr *UplinkManager, dialer *MultiDialer, store *ConfigStore,
 
 func (p *ProxyServer) HasActive() bool {
 	return p.activeConns.Load() > 0
+}
+
+// HasRecentTraffic reports whether actual payload bytes flowed through the proxy
+// within the given window (ignoring idle keep-alive tunnels).
+func (p *ProxyServer) HasRecentTraffic(window time.Duration) bool {
+	ts := p.lastTrafficNano.Load()
+	if ts == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, ts)) < window
 }
 
 func (p *ProxyServer) Start(ctx context.Context) error {
@@ -430,11 +448,15 @@ func (p *ProxyServer) relay(clientConn, upstream net.Conn, uplink *Uplink, relea
 }
 
 func (p *ProxyServer) copyAccounted(ctx context.Context, dst io.Writer, src io.Reader, uplink *Uplink) (int64, error) {
-	buf := make([]byte, 32*1024)
+	bp := relayBufPool.Get().(*[]byte)
+	buf := *bp
+	defer relayBufPool.Put(bp)
+
 	var total int64
 	for {
 		n, rerr := src.Read(buf)
 		if n > 0 {
+			p.lastTrafficNano.Store(time.Now().UnixNano())
 			if uplink != nil {
 				if pol := p.store.UplinkPolicy(uplink.Interface); pol.SpeedLimitMBps > 0 {
 					if lerr := p.limiters.Get(uplink.Interface, pol.SpeedLimitMBps).Wait(ctx, n); lerr != nil {

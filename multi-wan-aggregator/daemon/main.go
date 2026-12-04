@@ -23,24 +23,41 @@ type Daemon struct {
 	speedtest *SpeedtestRunner
 	api       *APIServer
 
-	pubMu         sync.Mutex
-	sysProxyMu    sync.Mutex
-	sysProxyOn    bool
+	pubMu          sync.Mutex
+	sysProxyMu     sync.Mutex
+	sysProxyOn     bool
 	sysProxyInited bool
+	wakeCh         chan struct{}
 }
 
 func NewDaemon() *Daemon {
 	d := &Daemon{
 		store:    NewConfigStore(),
 		limiters: NewLimiterRegistry(),
+		wakeCh:   make(chan struct{}, 1),
 	}
-	d.uplinks = NewUplinkManager(d.store, d.PublishState)
+	d.uplinks = NewUplinkManager(d.store, d.onUplinkOrDownloadUpdate)
 	d.dialer = NewMultiDialer(d.uplinks, d.limiters)
-	d.downloads = NewDownloadManager(d.uplinks, d.dialer, d.store, d.limiters, d.PublishState)
+	d.downloads = NewDownloadManager(d.uplinks, d.dialer, d.store, d.limiters, d.onUplinkOrDownloadUpdate)
 	d.proxy = NewProxyServer(d.uplinks, d.dialer, d.store, d.limiters)
 	d.speedtest = NewSpeedtestRunner(d.uplinks, d.dialer)
 	d.api = NewAPIServer(d)
 	return d
+}
+
+func (d *Daemon) WakePublisher() {
+	if d == nil || d.wakeCh == nil {
+		return
+	}
+	select {
+	case d.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) onUplinkOrDownloadUpdate() {
+	d.PublishState()
+	d.WakePublisher()
 }
 
 func (d *Daemon) BuildStatus() StatusSnapshot {
@@ -199,7 +216,14 @@ func (d *Daemon) PublishState() {
 	snap := d.BuildStatus()
 	d.store.WriteRuntimeState(snap)
 	d.pubMu.Unlock()
-	go d.syncSystemProxy(d.store.Get().Enabled)
+	cfg := d.store.Get()
+	want := cfg.Enabled && cfg.SyncSystemProxy && cfg.AutoProxyAddr != ""
+	d.sysProxyMu.Lock()
+	needsSync := !d.sysProxyInited || d.sysProxyOn != want
+	d.sysProxyMu.Unlock()
+	if needsSync {
+		go d.syncSystemProxy(cfg.Enabled)
+	}
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
@@ -227,14 +251,26 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Event-driven NetworkManager watcher
 	go d.uplinks.WatchNM(ctx)
 
-	// Adaptive state publisher: samples every 1s ONLY when downloads, proxy traffic,
-	// or UI panel are active; sleeps cleanly at 0% CPU when completely idle.
+	// True adaptive publisher: sleeps 20s when completely idle (keeping Panel.qml
+	// fresh under its 45s timeout with 20x fewer wakeups & zero idle tmpfs churn),
+	// and switches immediately to 1s (2s on battery background) whenever downloads,
+	// UI panel, or real proxy bytes are flowing.
 	go func() {
-		ticker := time.NewTicker(1 * time.Second)
-		flushTicker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
+		nextDelay := func(busy bool) time.Duration {
+			if busy {
+				if !d.downloads.HasActive() && !d.api.UIActive() && isOnBattery() {
+					return 2 * time.Second
+				}
+				return 1 * time.Second
+			}
+			return 20 * time.Second
+		}
+
+		timer := time.NewTimer(nextDelay(false))
+		flushTicker := time.NewTicker(60 * time.Second)
+		defer timer.Stop()
 		defer flushTicker.Stop()
-		idleTicks := 0
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -242,20 +278,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 				return
 			case <-flushTicker.C:
 				d.store.FlushUsage()
-			case <-ticker.C:
-				busy := d.downloads.HasActive() || d.proxy.HasActive() || d.api.UIActive()
-				if busy {
-					idleTicks = 0
-					d.uplinks.SampleRates()
-					d.PublishState()
-				} else {
-					idleTicks++
-					// Keep timestamp fresh every 10s when idle so panel FileView never treats it as stale
-					if idleTicks%10 == 0 {
-						d.uplinks.SampleRates()
-						d.PublishState()
+			case <-d.wakeCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
 					}
 				}
+				busy := d.downloads.HasActive() || d.api.UIActive() || d.proxy.HasRecentTraffic(3*time.Second)
+				timer.Reset(nextDelay(busy))
+			case <-timer.C:
+				busy := d.downloads.HasActive() || d.api.UIActive() || d.proxy.HasRecentTraffic(3*time.Second)
+				d.uplinks.SampleRates()
+				d.PublishState()
+				timer.Reset(nextDelay(busy))
 			}
 		}
 	}()

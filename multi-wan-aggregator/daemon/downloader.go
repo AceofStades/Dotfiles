@@ -1182,6 +1182,9 @@ func (j *DownloadJob) runChunked(targetURL string, total int64) error {
 							j.mu.Unlock()
 						}
 						consecutiveFails++
+						if consecutiveFails == 2 {
+							j.mgr.TriggerHealthCheck()
+						}
 						backoff := time.Duration(consecutiveFails) * 400 * time.Millisecond
 						if backoff > 3*time.Second {
 							backoff = 3 * time.Second

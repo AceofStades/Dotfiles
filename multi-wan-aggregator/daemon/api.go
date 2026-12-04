@@ -107,6 +107,7 @@ func (a *APIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (a *APIServer) handleUIHeartbeat(w http.ResponseWriter, r *http.Request) {
 	a.uiActiveTo.Store(time.Now().Add(8 * time.Second).UnixMilli())
 	a.daemon.PublishState()
+	a.daemon.WakePublisher()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

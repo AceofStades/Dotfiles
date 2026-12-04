@@ -124,4 +124,4 @@ async function updateBadge() {
 }
 
 updateBadge();
-setInterval(updateBadge, 15000);
+setInterval(updateBadge, 60000);

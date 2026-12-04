@@ -1171,3 +1171,51 @@ func TestSelectECMPNexthops(t *testing.T) {
 		t.Fatalf("expected nil v6 when only 1 v6 uplink healthy, got %v", v6)
 	}
 }
+
+func TestProxyRecentTrafficAndBufferPool(t *testing.T) {
+	p := NewProxyServer(nil, nil, NewConfigStore(), NewLimiterRegistry())
+	if p.HasRecentTraffic(3 * time.Second) {
+		t.Fatalf("expected HasRecentTraffic false initially")
+	}
+	// Simulate an idle keep-alive connection with no bytes flowing
+	p.activeConns.Add(1)
+	if !p.HasActive() {
+		t.Fatalf("expected HasActive true")
+	}
+	if p.HasRecentTraffic(3 * time.Second) {
+		t.Fatalf("idle keep-alive socket must NOT mark HasRecentTraffic true")
+	}
+	// Simulate actual payload relay through copyAccounted (with relayBufPool)
+	src := bytes.NewBufferString("hello-multilink-payload")
+	var dst bytes.Buffer
+	n, err := p.copyAccounted(context.Background(), &dst, src, nil)
+	if err != nil || n != int64(len("hello-multilink-payload")) {
+		t.Fatalf("copyAccounted failed: n=%d err=%v", n, err)
+	}
+	if !p.HasRecentTraffic(3 * time.Second) {
+		t.Fatalf("expected HasRecentTraffic true immediately after payload transfer")
+	}
+	// Tiny 1ns window should already be expired after a 1ms sleep
+	time.Sleep(2 * time.Millisecond)
+	if p.HasRecentTraffic(1 * time.Millisecond) {
+		t.Fatalf("expected HasRecentTraffic false after window elapsed")
+	}
+}
+
+func TestTriggerHealthCheckDebounce(t *testing.T) {
+	mgr := NewUplinkManager(NewConfigStore(), nil)
+	mgr.TriggerHealthCheck()
+	mgr.TriggerHealthCheck()
+	mgr.TriggerHealthCheck()
+
+	select {
+	case <-mgr.healthCheckCh:
+	default:
+		t.Fatalf("expected initial TriggerHealthCheck to enqueue signal")
+	}
+	select {
+	case <-mgr.healthCheckCh:
+		t.Fatalf("expected rapid repeated TriggerHealthCheck calls to be debounced")
+	default:
+	}
+}

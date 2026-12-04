@@ -521,6 +521,11 @@ func (d *MultiDialer) DialBalanced(ctx context.Context, addr string, sticky bool
 		}
 		counter.Add(-1)
 		lastErr = err
+		if len(ordered) >= 2 && idx == 0 {
+			// Reactive failover: trigger an immediate debounced health check on dial failure
+			// instead of polling aggressively when idle.
+			d.mgr.TriggerHealthCheck()
+		}
 	}
 	return nil, nil, noop, fmt.Errorf("all uplinks failed for %s: %w", addr, lastErr)
 }

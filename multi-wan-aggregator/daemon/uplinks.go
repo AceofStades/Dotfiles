@@ -40,23 +40,46 @@ type UplinkManager struct {
 	ewma        map[string]float64
 	sessionUse  map[string]int64
 	activeConns map[string]*atomic.Int64
-	listeners   []chan struct{}
-	syncMu      sync.Mutex
-	ecmpMu      sync.Mutex
-	lastECMPSig string
-	ecmpWarned  bool
-	onChange    func()
+	listeners        []chan struct{}
+	syncMu           sync.Mutex
+	ecmpMu           sync.Mutex
+	lastECMPSig      string
+	ecmpWarned       bool
+	healthCheckCh    chan struct{}
+	lastHealthTrigNs atomic.Int64
+	onChange         func()
 }
 
 func NewUplinkManager(store *ConfigStore, onChange func()) *UplinkManager {
 	return &UplinkManager{
-		store:       store,
-		uplinks:     map[string]*Uplink{},
-		samples:     map[string]rxTxSample{},
-		ewma:        map[string]float64{},
-		sessionUse:  map[string]int64{},
-		activeConns: map[string]*atomic.Int64{},
-		onChange:    onChange,
+		store:         store,
+		uplinks:       map[string]*Uplink{},
+		samples:       map[string]rxTxSample{},
+		ewma:          map[string]float64{},
+		sessionUse:    map[string]int64{},
+		activeConns:   map[string]*atomic.Int64{},
+		healthCheckCh: make(chan struct{}, 1),
+		onChange:      onChange,
+	}
+}
+
+// TriggerHealthCheck requests a debounced (max once per 10s), zero-fork
+// reachability check after a real dial failure for fast reactive failover.
+func (m *UplinkManager) TriggerHealthCheck() {
+	if m == nil || m.healthCheckCh == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := m.lastHealthTrigNs.Load()
+	if prev != 0 && time.Duration(now-prev) < 10*time.Second {
+		return
+	}
+	if !m.lastHealthTrigNs.CompareAndSwap(prev, now) {
+		return
+	}
+	select {
+	case m.healthCheckCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -764,6 +787,82 @@ func selectPolicyRoutingTargets(discovered []*Uplink, store *ConfigStore) map[st
 	return targets
 }
 
+var (
+	batteryCacheMu   sync.Mutex
+	batteryCacheVal  bool
+	batteryCacheTime time.Time
+)
+
+// isOnBattery reports true when the system has a Mains AC power supply whose
+// online sysfs attribute is "0". Cached for 15s for ~zero overhead.
+func isOnBattery() bool {
+	batteryCacheMu.Lock()
+	if !batteryCacheTime.IsZero() && time.Since(batteryCacheTime) < 15*time.Second {
+		val := batteryCacheVal
+		batteryCacheMu.Unlock()
+		return val
+	}
+	batteryCacheMu.Unlock()
+
+	onBat := false
+	if entries, err := os.ReadDir("/sys/class/power_supply"); err == nil {
+		foundMains := false
+		mainsOnline := false
+		for _, ent := range entries {
+			base := filepath.Join("/sys/class/power_supply", ent.Name())
+			if readSysString(filepath.Join(base, "type")) == "Mains" {
+				foundMains = true
+				if readSysString(filepath.Join(base, "online")) == "1" {
+					mainsOnline = true
+					break
+				}
+			}
+		}
+		if foundMains && !mainsOnline {
+			onBat = true
+		}
+	}
+
+	batteryCacheMu.Lock()
+	batteryCacheVal = onBat
+	batteryCacheTime = time.Now()
+	batteryCacheMu.Unlock()
+	return onBat
+}
+
+// probeFamilyLight performs a zero-TLS, zero-allocation-overhead TCP connect
+// liveness check out localIP when the uplink's public IP is already known.
+func probeFamilyLight(ctx context.Context, network, localIP string) (ok bool, latencyMs float64) {
+	if localIP == "" {
+		return false, 0
+	}
+	ip := net.ParseIP(localIP)
+	if ip == nil {
+		return false, 0
+	}
+	dialer := &net.Dialer{
+		Timeout:   2 * time.Second,
+		LocalAddr: &net.TCPAddr{IP: ip},
+	}
+	var endpoints []string
+	if network == "tcp6" {
+		endpoints = []string{"[2606:4700:4700::1111]:443", "[2606:4700:4700::1001]:443"}
+	} else {
+		endpoints = []string{"1.1.1.1:443", "1.0.0.1:443"}
+	}
+	for _, ep := range endpoints {
+		start := time.Now()
+		conn, err := dialer.DialContext(ctx, network, ep)
+		if err != nil {
+			continue
+		}
+		elapsed := float64(time.Since(start).Microseconds()) / 1000.0
+		_ = conn.Close()
+		return true, elapsed
+	}
+	return false, 0
+}
+
 func probeFamily(ctx context.Context, network, localIP string) (ok bool, publicIP string, latencyMs float64) {
 	if localIP == "" {
 		return false, "", 0
@@ -1128,6 +1227,92 @@ func uplinksChanged(prev map[string]*Uplink, next []*Uplink) bool {
 	return false
 }
 
+// LightweightHealthCheck verifies reachability of currently known uplinks using
+// zero subprocess forks (no nmcli/ip spawns) and lightweight TCP dials when
+// public IPs are already cached. Falls back to full Sync() only if an interface
+// IP changed or reachability flipped.
+func (m *UplinkManager) LightweightHealthCheck(ctx context.Context) {
+	snap := m.Snapshot()
+	if len(snap) == 0 {
+		return
+	}
+
+	for _, u := range snap {
+		cur4, _, cur6, _ := readGlobalAddrs(u.Interface)
+		if cur4 != u.IPv4 || cur6 != u.IPv6 {
+			_ = m.Sync(ctx, true)
+			return
+		}
+	}
+
+	type result struct {
+		iface   string
+		v4OK    bool
+		v4Lat   float64
+		v6OK    bool
+		v6Lat   float64
+		v4Check bool
+		v6Check bool
+	}
+	results := make([]result, len(snap))
+	var wg sync.WaitGroup
+	for i, u := range snap {
+		wg.Add(1)
+		go func(idx int, up *Uplink) {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			res := result{iface: up.Interface, v4OK: up.V4Healthy, v4Lat: up.V4LatencyMs, v6OK: up.V6Healthy, v6Lat: up.V6LatencyMs}
+			var pwg sync.WaitGroup
+			if up.IPv4 != "" && up.IPv4Gateway != "" {
+				res.v4Check = true
+				pwg.Add(1)
+				go func() {
+					defer pwg.Done()
+					res.v4OK, res.v4Lat = probeFamilyLight(pctx, "tcp4", up.IPv4)
+				}()
+			}
+			if up.IPv6 != "" && up.IPv6Gateway != "" {
+				res.v6Check = true
+				pwg.Add(1)
+				go func() {
+					defer pwg.Done()
+					res.v6OK, res.v6Lat = probeFamilyLight(pctx, "tcp6", up.IPv6)
+				}()
+			}
+			pwg.Wait()
+			results[idx] = res
+		}(i, u)
+	}
+	wg.Wait()
+
+	needFullSync := false
+	nowMs := nowMillis()
+	m.mu.Lock()
+	for _, r := range results {
+		u, ok := m.uplinks[r.iface]
+		if !ok {
+			continue
+		}
+		if (r.v4Check && r.v4OK != u.V4Healthy) || (r.v6Check && r.v6OK != u.V6Healthy) {
+			needFullSync = true
+			break
+		}
+		if r.v4Check && r.v4OK && r.v4Lat > 0 {
+			u.V4LatencyMs = r.v4Lat
+		}
+		if r.v6Check && r.v6OK && r.v6Lat > 0 {
+			u.V6LatencyMs = r.v6Lat
+		}
+		u.LastProbeAt = nowMs
+	}
+	m.mu.Unlock()
+
+	if needFullSync {
+		_ = m.Sync(ctx, true)
+	}
+}
+
 // WatchNM runs an event-driven `nmcli monitor` loop (0% idle CPU) and re-syncs
 // uplinks whenever NetworkManager reports interface state or IP changes.
 func (m *UplinkManager) WatchNM(ctx context.Context) {
@@ -1156,33 +1341,80 @@ func (m *UplinkManager) WatchNM(ctx context.Context) {
 		}
 	}()
 
-	// Gentle background health re-probe when 2+ uplinks are connected, OR when a
-	// connected uplink gained a new IPv4/IPv6 address (e.g. post-RA/DHCP) or has
-	// an assigned address family that previously probed unhealthy.
+	// Adaptive, battery-aware, zero-fork background health monitor:
+	// - Single healthy uplink: sleeps quietly (nmcli monitor handles link events at 0% CPU)
+	// - Multi-link on AC: lightweight TCP check every 60s (45s while traffic flows)
+	// - Multi-link on Battery: lightweight TCP check every 180s (60s while traffic flows)
+	// - Reactive dial failure: immediate zero-fork health check via TriggerHealthCheck()
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
+		nextInterval := func() time.Duration {
+			snap := m.Snapshot()
+			hasActiveTraffic := false
+			hasUnhealthyFamily := false
+			for _, u := range snap {
+				if u.RxBytesPerSec > 4096 || u.TxBytesPerSec > 4096 {
+					hasActiveTraffic = true
+				}
+				if (u.IPv4 != "" && u.IPv4Gateway != "" && !u.V4Healthy) ||
+					(u.IPv6 != "" && u.IPv6Gateway != "" && !u.V6Healthy) {
+					hasUnhealthyFamily = true
+				}
+			}
+			onBat := isOnBattery()
+			if len(snap) < 2 {
+				if hasUnhealthyFamily {
+					if onBat {
+						return 60 * time.Second
+					}
+					return 30 * time.Second
+				}
+				return 180 * time.Second
+			}
+			if onBat {
+				if hasActiveTraffic {
+					return 60 * time.Second
+				}
+				return 180 * time.Second
+			}
+			if hasActiveTraffic {
+				return 45 * time.Second
+			}
+			return 60 * time.Second
+		}
+
+		timer := time.NewTimer(nextInterval())
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-m.healthCheckCh:
+				m.LightweightHealthCheck(ctx)
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(nextInterval())
+			case <-timer.C:
 				snap := m.Snapshot()
-				needProbe := len(snap) >= 2
-				if !needProbe {
+				needCheck := len(snap) >= 2
+				if !needCheck {
 					for _, u := range snap {
 						cur4, _, cur6, _ := readGlobalAddrs(u.Interface)
 						if cur4 != u.IPv4 || cur6 != u.IPv6 ||
 							(u.IPv4 != "" && u.IPv4Gateway != "" && !u.V4Healthy) ||
 							(u.IPv6 != "" && u.IPv6Gateway != "" && !u.V6Healthy) {
-							needProbe = true
+							needCheck = true
 							break
 						}
 					}
 				}
-				if needProbe {
-					_ = m.Sync(ctx, true)
+				if needCheck {
+					m.LightweightHealthCheck(ctx)
 				}
+				timer.Reset(nextInterval())
 			}
 		}
 	}()
