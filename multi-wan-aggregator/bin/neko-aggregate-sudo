@@ -31,10 +31,8 @@ if (( enabled == 0 )); then
 fi
 
 PROXY_HTTP="http://127.0.0.1:17424"
-PROXY_SOCKS="socks5h://127.0.0.1:17423"
 if (( aggregating == 1 )); then
   PROXY_HTTP="http://127.0.0.1:17421"
-  PROXY_SOCKS="socks5h://127.0.0.1:17422"
 fi
 NO_PROXY_VAL="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
 
@@ -155,10 +153,8 @@ if [[ $cmd_base == "pacman" ]]; then
     /usr/bin/sudo "${sudo_opts[@]}" /usr/bin/env \
       HTTP_PROXY="$PROXY_HTTP" \
       HTTPS_PROXY="$PROXY_HTTP" \
-      ALL_PROXY="$PROXY_SOCKS" \
       http_proxy="$PROXY_HTTP" \
       https_proxy="$PROXY_HTTP" \
-      all_proxy="$PROXY_SOCKS" \
       NO_PROXY="$NO_PROXY_VAL" \
       no_proxy="$NO_PROXY_VAL" \
       "${patched_args[@]}"
@@ -173,10 +169,8 @@ case "$cmd_base" in
     exec /usr/bin/sudo "${sudo_opts[@]}" /usr/bin/env \
       HTTP_PROXY="$PROXY_HTTP" \
       HTTPS_PROXY="$PROXY_HTTP" \
-      ALL_PROXY="$PROXY_SOCKS" \
       http_proxy="$PROXY_HTTP" \
       https_proxy="$PROXY_HTTP" \
-      all_proxy="$PROXY_SOCKS" \
       NO_PROXY="$NO_PROXY_VAL" \
       no_proxy="$NO_PROXY_VAL" \
       "${cmd_args[@]}"

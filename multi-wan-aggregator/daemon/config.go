@@ -260,15 +260,15 @@ func (cs *ConfigStore) WriteRuntimeEnv(httpProxy, socksProxy, noProxy, bashEnv s
 		return
 	}
 	content := fmt.Sprintf(
-		"export HTTP_PROXY=%q\nexport HTTPS_PROXY=%q\nexport ALL_PROXY=%q\n"+
-			"export http_proxy=%q\nexport https_proxy=%q\nexport all_proxy=%q\n"+
-			"export NO_PROXY=%q\nexport no_proxy=%q\n",
-		httpProxy, httpProxy, socksProxy,
-		httpProxy, httpProxy, socksProxy,
-		noProxy, noProxy,
+		"export HTTP_PROXY=%q\nexport HTTPS_PROXY=%q\n"+
+			"export http_proxy=%q\nexport https_proxy=%q\n"+
+			"export NO_PROXY=%q\nexport no_proxy=%q\nexport BASH_ENV=%q\n",
+		httpProxy, httpProxy,
+		httpProxy, httpProxy,
+		noProxy, noProxy, bashEnv,
 	)
-	if bashEnv != "" {
-		content += fmt.Sprintf("export BASH_ENV=%q\n", bashEnv)
+	if socksProxy != "" {
+		content += fmt.Sprintf("export ALL_PROXY=%q\nexport all_proxy=%q\n", socksProxy, socksProxy)
 	}
 	_ = writeFileAtomic(cs.envPath, []byte(content), 0o644)
 }

@@ -160,15 +160,9 @@ func (d *Daemon) syncSystemProxy(enable bool) {
 		return
 	}
 	autoURL := "http://" + net.JoinHostPort(host, port)
-	socksURL := ""
-	if cfg.SOCKSStickyAddr != "" {
-		socksURL = "socks5h://" + cfg.SOCKSStickyAddr
-	} else if cfg.SOCKSStripedAddr != "" {
-		socksURL = "socks5h://" + cfg.SOCKSStripedAddr
-	}
 	noProxy := "localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
 	bashEnv := resolveBashEnvPath()
-	d.store.WriteRuntimeEnv(autoURL, socksURL, noProxy, bashEnv)
+	d.store.WriteRuntimeEnv(autoURL, "", noProxy, bashEnv)
 
 	if _, err := exec.LookPath("gsettings"); err == nil {
 		ignoreHosts := "['localhost', '127.0.0.0/8', '::1', '192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12', '100.64.0.0/10', '*.local']"
@@ -199,10 +193,8 @@ func (d *Daemon) syncSystemProxy(enable bool) {
 	if bashEnv != "" {
 		kv = append(kv, "BASH_ENV="+bashEnv)
 	}
-	if socksURL != "" {
-		kv = append(kv, "ALL_PROXY="+socksURL, "all_proxy="+socksURL)
-	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
+		_ = exec.Command("systemctl", "--user", "unset-environment", "ALL_PROXY", "all_proxy").Run()
 		_ = exec.Command("systemctl", append([]string{"--user", "set-environment"}, kv...)...).Run()
 	}
 	if _, err := exec.LookPath("dbus-update-activation-environment"); err == nil {

@@ -62,29 +62,28 @@ inject_proxy_and_exec() {
   if [[ -n $cur_p && $cur_p != "http://127.0.0.1:17421" && $cur_p != "http://127.0.0.1:17424" ]]; then
     exec /usr/bin/curl "$@"
   fi
-  if [[ -z $cur_p && -n ${ALL_PROXY:-} ]]; then
+  local cur_all="${ALL_PROXY:-${all_proxy:-}}"
+  if [[ -z $cur_p && -n $cur_all && $cur_all != "socks5h://127.0.0.1:17422" && $cur_all != "socks5h://127.0.0.1:17423" ]]; then
     exec /usr/bin/curl "$@"
   fi
   local np="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
   if [[ $content == *'"aggregating":true'* ]]; then
     exec env \
+      -u ALL_PROXY -u all_proxy \
       HTTP_PROXY="http://127.0.0.1:17421" \
       HTTPS_PROXY="http://127.0.0.1:17421" \
-      ALL_PROXY="socks5h://127.0.0.1:17422" \
       http_proxy="http://127.0.0.1:17421" \
       https_proxy="http://127.0.0.1:17421" \
-      all_proxy="socks5h://127.0.0.1:17422" \
       NO_PROXY="$np" \
       no_proxy="$np" \
       /usr/bin/curl "$@"
   else
     exec env \
+      -u ALL_PROXY -u all_proxy \
       HTTP_PROXY="http://127.0.0.1:17424" \
       HTTPS_PROXY="http://127.0.0.1:17424" \
-      ALL_PROXY="socks5h://127.0.0.1:17423" \
       http_proxy="http://127.0.0.1:17424" \
       https_proxy="http://127.0.0.1:17424" \
-      all_proxy="socks5h://127.0.0.1:17423" \
       NO_PROXY="$np" \
       no_proxy="$np" \
       /usr/bin/curl "$@"

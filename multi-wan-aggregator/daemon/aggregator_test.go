@@ -1357,3 +1357,73 @@ func TestHealthProbeHysteresisUnderTraffic(t *testing.T) {
 		t.Fatalf("expected previously unhealthy family not to preserve")
 	}
 }
+
+func TestSOCKS5PortHandlesHTTPConnectFallback(t *testing.T) {
+	// Simulates Chromium/Electron misparsing ALL_PROXY=socks5h://127.0.0.1:17423
+	// as an HTTP proxy and sending HTTP GET / CONNECT to the SOCKS5 listener.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok-http"))
+	}))
+	defer httpSrv.Close()
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok-tls"))
+	}))
+	defer tlsSrv.Close()
+
+	tmp := t.TempDir()
+	store := &ConfigStore{
+		cfgPath:   filepath.Join(tmp, "cfg.json"),
+		usagePath: filepath.Join(tmp, "usage.json"),
+		statePath: filepath.Join(tmp, "state.json"),
+		cfg:       defaultConfig(),
+		usage:     DailyUsage{Date: time.Now().Format("2006-01-02"), Bytes: map[string]int64{}},
+	}
+	store.cfg.HTTPProxyAddr = "127.0.0.1:0"
+	store.cfg.AutoProxyAddr = ""
+	store.cfg.SOCKSStripedAddr = "127.0.0.1:0"
+	store.cfg.SOCKSStickyAddr = "127.0.0.1:0"
+
+	mgr := NewUplinkManager(store, nil)
+	u1 := &Uplink{Interface: "sim0", Label: "Sim0", Kind: KindEthernet, IPv4: "127.0.0.1", V4Healthy: true, Enabled: true, Active: true}
+	mgr.uplinks = map[string]*Uplink{"sim0": u1}
+	mgr.ordered = []*Uplink{u1}
+
+	limiters := NewLimiterRegistry()
+	dialer := NewMultiDialer(mgr, limiters)
+	dialer.bypassLocal = false
+	proxy := NewProxyServer(mgr, dialer, store, limiters)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := proxy.Start(ctx); err != nil {
+		t.Fatalf("proxy start: %v", err)
+	}
+	defer proxy.Close()
+
+	// listeners[2] is SOCKS5 sticky (HTTP=0, SOCKS5_striped=1, SOCKS5_sticky=2)
+	socksAsHTTP, _ := url.Parse("http://" + proxy.listeners[2].Addr().String())
+	tr := tlsSrv.Client().Transport.(*http.Transport).Clone()
+	tr.Proxy = http.ProxyURL(socksAsHTTP)
+	client := &http.Client{Transport: tr}
+
+	resp, err := client.Get(httpSrv.URL)
+	if err != nil {
+		t.Fatalf("HTTP GET via SOCKS5 fallback failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "ok-http" {
+		t.Fatalf("unexpected HTTP fallback response: %d %q", resp.StatusCode, string(body))
+	}
+
+	resp2, err := client.Get(tlsSrv.URL)
+	if err != nil {
+		t.Fatalf("HTTPS CONNECT via SOCKS5 fallback failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != 200 || string(body2) != "ok-tls" {
+		t.Fatalf("unexpected HTTPS CONNECT fallback response: %d %q", resp2.StatusCode, string(body2))
+	}
+}

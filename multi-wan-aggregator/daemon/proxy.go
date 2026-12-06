@@ -139,6 +139,10 @@ func (p *ProxyServer) Close() {
 }
 
 func (p *ProxyServer) handleHTTPProxy(w http.ResponseWriter, r *http.Request, autoMode bool) {
+	p.handleHTTPProxyWithDefault(w, r, autoMode, false)
+}
+
+func (p *ProxyServer) handleHTTPProxyWithDefault(w http.ResponseWriter, r *http.Request, autoMode, defaultSticky bool) {
 	host := r.Host
 	if host == "" && r.URL != nil {
 		host = r.URL.Host
@@ -146,7 +150,7 @@ func (p *ProxyServer) handleHTTPProxy(w http.ResponseWriter, r *http.Request, au
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	sticky := r.Header.Get("X-Neko-Mode") == "sticky"
+	sticky := defaultSticky || r.Header.Get("X-Neko-Mode") == "sticky"
 	if autoMode && r.Header.Get("X-Neko-Mode") == "" {
 		// In desktop auto-proxy mode, stripe known CDN/download/mirror/package hosts
 		// across every uplink while keeping general websites/auth/banking sticky per host.
@@ -298,9 +302,102 @@ func (p *ProxyServer) serveSOCKS5(ctx context.Context, ln net.Listener, sticky b
 	}
 }
 
+type bufferedConn struct {
+	net.Conn
+	r       *bufio.Reader
+	onClose func()
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func (b *bufferedConn) Close() error {
+	if b.onClose != nil {
+		b.onClose()
+	}
+	return b.Conn.Close()
+}
+
+type singleConnListener struct {
+	conn net.Conn
+	addr net.Addr
+	once sync.Once
+	done chan struct{}
+}
+
+func newSingleConnListener(conn net.Conn) *singleConnListener {
+	return &singleConnListener{
+		conn: conn,
+		addr: conn.LocalAddr(),
+		done: make(chan struct{}),
+	}
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	var c net.Conn
+	l.once.Do(func() {
+		c = l.conn
+	})
+	if c != nil {
+		return c, nil
+	}
+	<-l.done
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error {
+	select {
+	case <-l.done:
+	default:
+		close(l.done)
+	}
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr {
+	return l.addr
+}
+
 func (p *ProxyServer) handleSOCKS5Conn(ctx context.Context, conn net.Conn, sticky bool) {
 	br := bufio.NewReader(conn)
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+
+	// If a Chromium/Electron client misparses ALL_PROXY=socks5h:// as an HTTP proxy
+	// and sends HTTP/CONNECT here, peek the first byte and serve HTTP cleanly instead
+	// of closing the socket with ERR_EMPTY_RESPONSE.
+	first, err := br.Peek(1)
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	if first[0] != 0x05 {
+		_ = conn.SetDeadline(time.Time{})
+		var ln *singleConnListener
+		bc := &bufferedConn{
+			Conn: conn,
+			r:    br,
+			onClose: func() {
+				if ln != nil {
+					_ = ln.Close()
+				}
+			},
+		}
+		ln = newSingleConnListener(bc)
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				p.handleHTTPProxyWithDefault(w, r, false, sticky)
+			}),
+			ReadHeaderTimeout: 30 * time.Second,
+		}
+		go func() {
+			<-ctx.Done()
+			_ = srv.Close()
+		}()
+		_ = srv.Serve(ln)
+		_ = conn.Close()
+		return
+	}
 
 	// Greeting: VER, NMETHODS, METHODS...
 	hdr := make([]byte, 2)

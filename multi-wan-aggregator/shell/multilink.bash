@@ -54,18 +54,16 @@ _neko_multilink_sync_env() {
         if [[ $st == *'"aggregating":true'* ]]; then
           export HTTP_PROXY="http://127.0.0.1:17421"
           export HTTPS_PROXY="http://127.0.0.1:17421"
-          export ALL_PROXY="socks5h://127.0.0.1:17422"
           export http_proxy="http://127.0.0.1:17421"
           export https_proxy="http://127.0.0.1:17421"
-          export all_proxy="socks5h://127.0.0.1:17422"
         else
           export HTTP_PROXY="http://127.0.0.1:17424"
           export HTTPS_PROXY="http://127.0.0.1:17424"
-          export ALL_PROXY="socks5h://127.0.0.1:17423"
           export http_proxy="http://127.0.0.1:17424"
           export https_proxy="http://127.0.0.1:17424"
-          export all_proxy="socks5h://127.0.0.1:17423"
         fi
+        [[ ${ALL_PROXY:-} == "socks5h://127.0.0.1:17422" || ${ALL_PROXY:-} == "socks5h://127.0.0.1:17423" ]] && unset ALL_PROXY
+        [[ ${all_proxy:-} == "socks5h://127.0.0.1:17422" || ${all_proxy:-} == "socks5h://127.0.0.1:17423" ]] && unset all_proxy
         export NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
         export no_proxy="$NO_PROXY"
         _NEKO_MULTILINK_EXPORTED=1

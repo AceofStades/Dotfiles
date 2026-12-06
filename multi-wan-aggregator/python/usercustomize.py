@@ -48,19 +48,19 @@ def _neko_sync_python_proxy():
 
     if '"aggregating":true' in state:
         http_p = "http://127.0.0.1:17421"
-        socks_p = "socks5h://127.0.0.1:17422"
     else:
         http_p = "http://127.0.0.1:17424"
-        socks_p = "socks5h://127.0.0.1:17423"
+
+    for sk in ("ALL_PROXY", "all_proxy"):
+        if os.environ.get(sk) in ("socks5h://127.0.0.1:17422", "socks5h://127.0.0.1:17423"):
+            os.environ.pop(sk, None)
 
     no_p = "localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
     for k, v in (
         ("HTTP_PROXY", http_p),
         ("HTTPS_PROXY", http_p),
-        ("ALL_PROXY", socks_p),
         ("http_proxy", http_p),
         ("https_proxy", http_p),
-        ("all_proxy", socks_p),
         ("NO_PROXY", no_p),
         ("no_proxy", no_p),
     ):
