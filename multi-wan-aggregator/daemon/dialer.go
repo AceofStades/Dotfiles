@@ -392,8 +392,9 @@ func (d *MultiDialer) CanReachHost(ctx context.Context, u *Uplink, host string) 
 	return false
 }
 
-// isLocalOrPrivateTarget returns true for loopback, link-local, or RFC1918/ULA
-// LAN targets so local servers, routers, and printers always dial directly.
+// isLocalOrPrivateTarget returns true for loopback, link-local, RFC1918/ULA, or
+// CGNAT (100.64.0.0/10, e.g. Tailscale) targets so local servers, routers, and
+// mesh peers always dial directly.
 func isLocalOrPrivateTarget(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".localhost") {
@@ -403,28 +404,48 @@ func isLocalOrPrivateTarget(host string) bool {
 	if ip == nil {
 		return false
 	}
+	if v4 := ip.To4(); v4 != nil {
+		// CGNAT / Tailscale 100.64.0.0/10
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
 }
 
 // isBulkDownloadHost classifies CDN, mirror, package-registry, game-content,
-// video, and file-hosting domains that benefit from full multi-uplink striping
-// in desktop auto-proxy mode, while leaving auth/banking/chat sites sticky per host.
+// model-hub, video, and file-hosting domains that benefit from multi-uplink
+// striping in desktop auto-proxy mode, while leaving auth/banking/chat sticky.
 func isBulkDownloadHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	patterns := []string{
-		"cdn", "mirror", "download", "dl.", "files.", "file.", "release",
+		"cdn", "mirror", "mirrors.", "cache.", "artifacts.",
+		"download", "dl.", "files.", "file.", "release",
 		"storage", "blob", "bucket", "object", "assets", "static", "media",
-		"s3.", ".s3-", "r2.", "cloudfront.net", "fastly.net", "akamaized.net",
-		"akamaihd.net", "edgecastcdn.net", "azureedge.net", "bunnycdn",
-		"flathub.org", "flatpak", "pkgbuild.com", "archlinux", "niranjan.co",
-		"albony.in", "nxtgen.com", "cicku.me", "kernel.org", "debian.org",
-		"ubuntu.com", "fedoraproject.org", "github.com", "githubusercontent.com",
-		"gitlab.com", "sourceforge.net", "archive.org", "huggingface.co",
+		"s3.", ".s3-", "amazonaws.com", "r2.", "cloudflarestorage.com",
+		"storage.googleapis.com", "blob.core.windows.net",
+		"cloudfront.net", "fastly.net", "akamaized.net", "akamaihd.net",
+		"akamaitechnologies.com", "edgecastcdn.net", "azureedge.net", "bunnycdn",
+		"jsdelivr.net", "unpkg.com",
+		"flathub.org", "flatpak", "pkgbuild.com", "archlinux", "aur.archlinux.org",
+		"niranjan.co", "albony.in", "nxtgen.com", "cicku.me",
+		"kernel.org", "debian.org", "ubuntu.com", "fedoraproject.org",
+		"github.com", "githubusercontent.com", "gitlab.com", "sourceforge.net", "archive.org",
+		"huggingface.co", "hf.co", "xethub", "ollama.com", "ollama.ai",
+		"civitai.com", "modelscope", "kaggle.com",
 		"pypi.org", "pythonhosted.org", "npmjs.org", "crates.io", "proxy.golang.org",
+		"nodejs.org", "playwright.dev", "nousresearch.com", "astral.sh",
+		"rust-lang.org", "rustup.rs", "go.dev", "golang.org",
+		"python.org", "anaconda.org", "rubygems.org", "maven.org", "nuget.org", "brew.sh",
+		"pkg.dev", "r2.dev",
 		"docker.io", "docker.com", "ghcr.io", "gcr.io", "quay.io",
-		"steamcontent.com", "steampowered.com", "epicgames.com", "rbxcdn.com",
-		"googlevideo.com", "googleusercontent.com", "gvt1.com", "speed.cloudflare.com",
-		"nflxvideo.net", "mediafire.com", "mega.nz", "pixeldrain.com", "gofile.io",
+		"steamcontent.com", "steampowered.com", "steamstatic.com", "epicgames.com",
+		"rbxcdn.com", "itch.io", "nexusmods.com", "modrinth.com", "curseforge.com",
+		"googlevideo.com", "googleusercontent.com", "gvt1.com", "gvt2.com",
+		"dl.google.com", "drive.usercontent.google.com", "dropboxusercontent.com",
+		"speed.cloudflare.com", "nflxvideo.net", "vimeocdn.com", "ttvnw.net",
+		"fbcdn.net", "twimg.com", "discordapp.net", "discord.media",
+		"mediafire.com", "mega.nz", "pixeldrain.com", "gofile.io",
 		"1fichier.com", "hetzner.com", "digitaloceanspaces.com",
 	}
 	for _, p := range patterns {
@@ -452,8 +473,8 @@ func (d *MultiDialer) DialBalanced(ctx context.Context, addr string, sticky bool
 		return conn, nil, noop, err
 	}
 	uplinks := d.mgr.ActiveUplinks()
-	if len(uplinks) == 0 {
-		// Fall back to default OS dialer if daemon hasn't discovered any active uplink
+	if len(uplinks) <= 1 {
+		// Single uplink or paused: zero-overhead OS default pass-through (main Ethernet / VPN)
 		nd := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 		conn, err := nd.DialContext(ctx, "tcp", addr)
 		return conn, nil, noop, err
@@ -504,6 +525,11 @@ func (d *MultiDialer) DialBalanced(ctx context.Context, addr string, sticky bool
 		}
 		counter.Add(-1)
 		lastErr = err
+		if len(ordered) >= 2 && idx == 0 {
+			// Reactive failover: trigger an immediate debounced health check on dial failure
+			// instead of polling aggressively when idle.
+			d.mgr.TriggerHealthCheck()
+		}
 	}
 	return nil, nil, noop, fmt.Errorf("all uplinks failed for %s: %w", addr, lastErr)
 }
@@ -535,39 +561,57 @@ func (d *MultiDialer) orderUplinks(uplinks []*Uplink, host string, sticky bool) 
 		return out
 	}
 
-	// Striped weighted selection: prefer uplinks with higher EWMA throughput relative
-	// to their current active connection count (least-loaded proportional scheduling).
-	// When no throughput has been measured yet, round-robin evenly across all links.
-	hasThroughput := false
-	for _, u := range uplinks {
+	// Striped weighted selection: rotate first so equal-score ties alternate cleanly,
+	// give unmeasured uplinks optimistic exploration weight (mean of measured links)
+	// instead of penalizing them, enforce a 1/6 floor against stale skew, and never
+	// stack multiple connections onto a busy link while another healthy link is idle.
+	idx := int(d.rrCounter.Add(1)-1) % len(uplinks)
+	rotated := make([]*Uplink, 0, len(uplinks))
+	rotated = append(rotated, uplinks[idx:]...)
+	rotated = append(rotated, uplinks[:idx]...)
+
+	var measuredSum, maxMeasured float64
+	measuredCount := 0
+	for _, u := range rotated {
 		if u.EwmaBytesPerSec > 256*1024 {
-			hasThroughput = true
-			break
+			measuredSum += u.EwmaBytesPerSec
+			measuredCount++
+			if u.EwmaBytesPerSec > maxMeasured {
+				maxMeasured = u.EwmaBytesPerSec
+			}
 		}
 	}
 
-	out := append([]*Uplink(nil), uplinks...)
-	if !hasThroughput {
-		idx := int(d.rrCounter.Add(1)-1) % len(out)
-		rotated := make([]*Uplink, 0, len(out))
-		rotated = append(rotated, out[idx:]...)
-		rotated = append(rotated, out[:idx]...)
+	if measuredCount == 0 {
+		sort.SliceStable(rotated, func(i, j int) bool {
+			return rotated[i].ActiveConns < rotated[j].ActiveConns
+		})
 		return rotated
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		wi := out[i].EwmaBytesPerSec
-		if wi < 256*1024 {
-			wi = 1024 * 1024
+	meanMeasured := measuredSum / float64(measuredCount)
+	minWeight := maxMeasured / 6.0
+	if minWeight < 512*1024 {
+		minWeight = 512 * 1024
+	}
+	effWeight := func(u *Uplink) float64 {
+		if u.EwmaBytesPerSec <= 256*1024 {
+			return meanMeasured
 		}
-		wj := out[j].EwmaBytesPerSec
-		if wj < 256*1024 {
-			wj = 1024 * 1024
+		if u.EwmaBytesPerSec < minWeight {
+			return minWeight
 		}
-		ci := float64(out[i].ActiveConns + 1)
-		cj := float64(out[j].ActiveConns + 1)
-		// Higher available bandwidth per slot wins
-		return (wi / ci) > (wj / cj)
+		return u.EwmaBytesPerSec
+	}
+
+	sort.SliceStable(rotated, func(i, j int) bool {
+		// Zero-starvation rule: always fill an idle healthy uplink before stacking.
+		if (rotated[i].ActiveConns == 0) != (rotated[j].ActiveConns == 0) {
+			return rotated[i].ActiveConns == 0
+		}
+		ci := float64(rotated[i].ActiveConns + 1)
+		cj := float64(rotated[j].ActiveConns + 1)
+		return (effWeight(rotated[i]) / ci) > (effWeight(rotated[j]) / cj)
 	})
-	return out
+	return rotated
 }

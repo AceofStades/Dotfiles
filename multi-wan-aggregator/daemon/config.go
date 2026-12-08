@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -13,6 +15,8 @@ type ConfigStore struct {
 	cfgPath    string
 	usagePath  string
 	statePath  string
+	pidPath    string
+	envPath    string
 	cfg        Config
 	usage      DailyUsage
 	dirtyUsage bool
@@ -68,10 +72,13 @@ func stateDataDir() string {
 }
 
 func NewConfigStore() *ConfigStore {
+	rt := runtimeDir()
 	cs := &ConfigStore{
 		cfgPath:   filepath.Join(configDir(), "aggregate.json"),
 		usagePath: filepath.Join(stateDataDir(), "aggregate-usage.json"),
-		statePath: filepath.Join(runtimeDir(), "aggregate.json"),
+		statePath: filepath.Join(rt, "aggregate.json"),
+		pidPath:   filepath.Join(rt, "aggregate.pid"),
+		envPath:   filepath.Join(rt, "aggregate.env"),
 		cfg:       defaultConfig(),
 		usage: DailyUsage{
 			Date:  time.Now().Format("2006-01-02"),
@@ -238,5 +245,38 @@ func (cs *ConfigStore) FlushUsage() {
 func (cs *ConfigStore) WriteRuntimeState(snap StatusSnapshot) {
 	if data, err := json.Marshal(snap); err == nil {
 		_ = writeFileAtomic(cs.statePath, data, 0o644)
+	}
+}
+
+func (cs *ConfigStore) WritePID() {
+	if cs.pidPath == "" {
+		return
+	}
+	_ = writeFileAtomic(cs.pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
+}
+
+func (cs *ConfigStore) WriteRuntimeEnv(httpProxy, socksProxy, noProxy, bashEnv string) {
+	if cs.envPath == "" {
+		return
+	}
+	content := fmt.Sprintf(
+		"export HTTP_PROXY=%q\nexport HTTPS_PROXY=%q\n"+
+			"export http_proxy=%q\nexport https_proxy=%q\n"+
+			"export NO_PROXY=%q\nexport no_proxy=%q\nexport BASH_ENV=%q\n",
+		httpProxy, httpProxy,
+		httpProxy, httpProxy,
+		noProxy, noProxy, bashEnv,
+	)
+	if socksProxy != "" {
+		content += fmt.Sprintf("export ALL_PROXY=%q\nexport all_proxy=%q\n", socksProxy, socksProxy)
+	}
+	_ = writeFileAtomic(cs.envPath, []byte(content), 0o644)
+}
+
+func (cs *ConfigStore) RemoveRuntimeState() {
+	for _, p := range []string{cs.statePath, cs.pidPath, cs.envPath} {
+		if p != "" {
+			_ = os.Remove(p)
+		}
 	}
 }

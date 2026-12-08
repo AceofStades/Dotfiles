@@ -96,11 +96,12 @@ func (u *Uplink) FamilyBadge() string {
 }
 
 type DownloadRequest struct {
-	URL      string            `json:"url"`
-	Output   string            `json:"output,omitempty"`
-	Filename string            `json:"filename,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"`
-	Uplinks  []string          `json:"uplinks,omitempty"`
+	URL           string            `json:"url"`
+	Output        string            `json:"output,omitempty"`
+	Filename      string            `json:"filename,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	Uplinks       []string          `json:"uplinks,omitempty"`
+	ResumePartial bool              `json:"resumePartial,omitempty"`
 }
 
 type DownloadUplinkProgress struct {

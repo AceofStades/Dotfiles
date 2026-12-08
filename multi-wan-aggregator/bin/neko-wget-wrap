@@ -1,0 +1,162 @@
+#!/bin/bash
+
+# neko:summary=Universal wget shim routed through Neko Multi-Link chunked downloader
+# neko:group=network
+# neko:name=wget-wrap
+# neko:hidden=true
+# neko:args=[wget args...]
+
+set -u
+
+rt_dir="${XDG_RUNTIME_DIR:-/tmp}/neko"
+pid_file="$rt_dir/aggregate.pid"
+state_file="$rt_dir/aggregate.json"
+
+daemon_ok=0
+if [[ -r $pid_file && -r $state_file ]]; then
+  dpid=$(< "$pid_file")
+  if [[ $dpid =~ ^[0-9]+$ ]] && kill -0 "$dpid" 2>/dev/null; then
+    content=$(< "$state_file")
+    if [[ $content == *'"enabled":true,"includeWifi":'* ]]; then
+      daemon_ok=1
+    fi
+  fi
+fi
+
+fallback_raw() {
+  if [[ -x /usr/bin/wget ]]; then
+    exec /usr/bin/wget "$@"
+  fi
+  exec /usr/bin/curl -fL "$@"
+}
+
+if (( daemon_ok == 0 )); then
+  fallback_raw "$@"
+fi
+
+out_path=""
+dir_prefix=""
+url=""
+quiet=0
+resume_partial=0
+stdout_stream=0
+headers=()
+skip_next=0
+next_kind=""
+unsafe=0
+
+for arg in "$@"; do
+  if (( skip_next == 1 )); then
+    case "$next_kind" in
+      out) out_path="$arg" ;;
+      dir) dir_prefix="$arg" ;;
+      hdr) headers+=(-H "$arg") ;;
+      ua)  headers+=(-H "User-Agent: $arg") ;;
+      ref) headers+=(-H "Referer: $arg") ;;
+      ignore) ;;
+    esac
+    skip_next=0
+    next_kind=""
+    continue
+  fi
+
+  case "$arg" in
+    -O | --output-document)
+      skip_next=1
+      next_kind="out"
+      ;;
+    --output-document=*)
+      out_path="${arg#--output-document=}"
+      ;;
+    -O-)
+      stdout_stream=1
+      ;;
+    -P | --directory-prefix)
+      skip_next=1
+      next_kind="dir"
+      ;;
+    --directory-prefix=*)
+      dir_prefix="${arg#--directory-prefix=}"
+      ;;
+    -c | --continue)
+      resume_partial=1
+      ;;
+    -q | --quiet | -nv | --no-verbose)
+      quiet=1
+      ;;
+    --header)
+      skip_next=1
+      next_kind="hdr"
+      ;;
+    --header=*)
+      headers+=(-H "${arg#--header=}")
+      ;;
+    -U | --user-agent)
+      skip_next=1
+      next_kind="ua"
+      ;;
+    --user-agent=*)
+      headers+=(-H "User-Agent: ${arg#--user-agent=}")
+      ;;
+    --referer)
+      skip_next=1
+      next_kind="ref"
+      ;;
+    --referer=*)
+      headers+=(-H "Referer: ${arg#--referer=}")
+      ;;
+    -t | --tries | -T | --timeout | --read-timeout | --dns-timeout | --connect-timeout | --wait | --waitretry | --progress)
+      skip_next=1
+      next_kind="ignore"
+      ;;
+    --tries=* | --timeout=* | --read-timeout=* | --dns-timeout=* | --connect-timeout=* | --wait=* | --waitretry=* | --progress=* | --show-progress | --no-clobber | -nc)
+      ;;
+    http://* | https://*)
+      if [[ -n $url ]]; then
+        unsafe=1
+      else
+        url="$arg"
+      fi
+      ;;
+    *)
+      unsafe=1
+      ;;
+  esac
+done
+
+if [[ $out_path == "-" ]]; then
+  stdout_stream=1
+fi
+
+if (( unsafe == 1 )) || [[ -z $url ]]; then
+  if [[ -x /usr/bin/wget ]]; then
+    exec /usr/bin/wget "$@"
+  fi
+  echo "neko-wget-wrap: unsupported wget flags and /usr/bin/wget is not installed" >&2
+  exit 2
+fi
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+if (( stdout_stream == 1 )); then
+  exec "$SCRIPT_DIR/neko-aggregate" stream "$url"
+fi
+
+dl_args=("$url" --stderr)
+if [[ -n $out_path ]]; then
+  dl_args+=(-o "$out_path")
+elif [[ -n $dir_prefix ]]; then
+  dl_args+=(-o "$dir_prefix")
+else
+  dl_args+=(-o "$PWD")
+fi
+if (( resume_partial == 1 )); then
+  dl_args+=(--resume-partial)
+fi
+if (( quiet == 1 )); then
+  dl_args+=(-q)
+fi
+if (( ${#headers[@]} > 0 )); then
+  dl_args+=("${headers[@]}")
+fi
+
+exec "$SCRIPT_DIR/neko-aggregate" download "${dl_args[@]}"

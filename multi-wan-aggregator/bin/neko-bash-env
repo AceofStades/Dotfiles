@@ -1,0 +1,54 @@
+#!/bin/bash
+
+# neko:summary=Zero-fork BASH_ENV proxy hook for non-interactive bash processes
+# neko:group=network
+# neko:name=bash-env
+# neko:hidden=true
+# neko:args=
+
+[[ ${NEKO_AGGREGATE_NO_PROXY:-0} == 1 ]] && return 0 2>/dev/null || true
+
+_neko_rt="${XDG_RUNTIME_DIR:-/tmp}/neko"
+_neko_pid_file="${_neko_rt}/aggregate.pid"
+_neko_state_file="${_neko_rt}/aggregate.json"
+
+_neko_alive=0
+if [[ -r $_neko_pid_file && -r $_neko_state_file ]]; then
+  _neko_pid=$(< "$_neko_pid_file")
+  if [[ $_neko_pid =~ ^[0-9]+$ ]] && kill -0 "$_neko_pid" 2>/dev/null; then
+    _neko_alive=1
+  fi
+fi
+
+_neko_cur="${HTTP_PROXY:-${http_proxy:-}}"
+if (( _neko_alive == 1 )); then
+  _neko_content=$(< "$_neko_state_file")
+  if [[ $_neko_content == *'"enabled":true,"includeWifi":'* ]]; then
+    if [[ -z $_neko_cur || $_neko_cur == "http://127.0.0.1:17421" || $_neko_cur == "http://127.0.0.1:17424" || ${_NEKO_MULTILINK_EXPORTED:-0} == 1 ]]; then
+      if [[ $_neko_content == *'"aggregating":true'* ]]; then
+        export HTTP_PROXY="http://127.0.0.1:17421"
+        export HTTPS_PROXY="http://127.0.0.1:17421"
+        export http_proxy="http://127.0.0.1:17421"
+        export https_proxy="http://127.0.0.1:17421"
+      else
+        export HTTP_PROXY="http://127.0.0.1:17424"
+        export HTTPS_PROXY="http://127.0.0.1:17424"
+        export http_proxy="http://127.0.0.1:17424"
+        export https_proxy="http://127.0.0.1:17424"
+      fi
+      [[ ${ALL_PROXY:-} == "socks5h://127.0.0.1:17422" || ${ALL_PROXY:-} == "socks5h://127.0.0.1:17423" ]] && unset ALL_PROXY
+      [[ ${all_proxy:-} == "socks5h://127.0.0.1:17422" || ${all_proxy:-} == "socks5h://127.0.0.1:17423" ]] && unset all_proxy
+      export NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
+      export no_proxy="$NO_PROXY"
+      _NEKO_MULTILINK_EXPORTED=1
+    fi
+  elif [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 || $_neko_cur == "http://127.0.0.1:17421" || $_neko_cur == "http://127.0.0.1:17424" ]]; then
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
+    _NEKO_MULTILINK_EXPORTED=0
+  fi
+elif [[ ${_NEKO_MULTILINK_EXPORTED:-0} == 1 || $_neko_cur == "http://127.0.0.1:17421" || $_neko_cur == "http://127.0.0.1:17424" ]]; then
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
+  _NEKO_MULTILINK_EXPORTED=0
+fi
+
+unset _neko_rt _neko_pid_file _neko_state_file _neko_alive _neko_pid _neko_content _neko_cur

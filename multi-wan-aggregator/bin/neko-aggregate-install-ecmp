@@ -1,0 +1,49 @@
+#!/bin/bash
+
+# neko:summary=Install persistent CAP_NET_ADMIN Kernel ECMP helper (one-time sudo setup)
+# neko:group=network
+# neko:name=aggregate-install-ecmp
+# neko:args=
+# neko:examples=neko-aggregate-install-ecmp
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+SRC="$ROOT/aggregator/ecmp-helper/neko-ecmp-route.c"
+BIN="$ROOT/aggregator/neko-ecmp-route"
+DEST="/usr/local/libexec/neko-ecmp-route"
+
+if [[ ! -f $SRC ]]; then
+  echo "error: missing $SRC" >&2
+  exit 1
+fi
+
+echo "Building $BIN ..."
+gcc -O2 -Wall -Wextra -Werror -o "$BIN" "$SRC"
+
+echo "Installing $DEST with CAP_NET_ADMIN (one-time sudo; works automatically across all future reboots)..."
+/usr/bin/sudo /usr/bin/install -d -m 0755 /usr/local/libexec
+/usr/bin/sudo /usr/bin/install -o root -g "$USER" -m 0750 "$BIN" "$DEST"
+/usr/bin/sudo /usr/bin/setcap cap_net_admin=ep "$DEST"
+
+echo "Enabling persistent L4 5-tuple kernel ECMP multipath hash policy (/etc/sysctl.d/90-neko-ecmp.conf)..."
+printf '%s\n' \
+  "# Neko Multi-Link: L4 5-tuple ECMP multipath hashing across active WANs" \
+  "net.ipv4.fib_multipath_hash_policy = 1" \
+  "net.ipv6.fib_multipath_hash_policy = 1" \
+  | /usr/bin/sudo /usr/bin/tee /etc/sysctl.d/90-neko-ecmp.conf >/dev/null
+/usr/bin/sudo /usr/bin/sysctl -q -p /etc/sysctl.d/90-neko-ecmp.conf || true
+
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active neko-aggregate.service >/dev/null 2>&1; then
+  echo "Refreshing neko-aggregate to apply kernel ECMP immediately..."
+  "$ROOT/bin/neko-aggregate" refresh || true
+fi
+
+echo
+echo "=== Kernel ECMP Verification ==="
+getcap "$DEST"
+sysctl net.ipv4.fib_multipath_hash_policy net.ipv6.fib_multipath_hash_policy 2>/dev/null || true
+ip -4 rule show | grep -E '15000|20000' || true
+ip -4 route show table 250 || true
+ip -6 rule show | grep -E '15000|20000' || true
+ip -6 route show table 250 || true

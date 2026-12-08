@@ -8,18 +8,33 @@
 
 set -u
 
-state_file="${XDG_RUNTIME_DIR:-/tmp}/neko/aggregate.json"
+rt_dir="${XDG_RUNTIME_DIR:-/tmp}/neko"
+pid_file="$rt_dir/aggregate.pid"
+state_file="$rt_dir/aggregate.json"
+enabled=0
 aggregating=0
-if [[ -r $state_file ]]; then
-  content=$(< "$state_file")
-  if [[ $content == *'"aggregating":true'* ]]; then
-    aggregating=1
+if [[ -r $pid_file && -r $state_file ]]; then
+  dpid=$(< "$pid_file")
+  if [[ $dpid =~ ^[0-9]+$ ]] && kill -0 "$dpid" 2>/dev/null; then
+    content=$(< "$state_file")
+    if [[ $content == *'"enabled":true,"includeWifi":'* ]]; then
+      enabled=1
+      if [[ $content == *'"aggregating":true'* ]]; then
+        aggregating=1
+      fi
+    fi
   fi
 fi
 
-if (( aggregating == 0 )); then
+if (( enabled == 0 )); then
   exec /usr/bin/sudo "$@"
 fi
+
+PROXY_HTTP="http://127.0.0.1:17424"
+if (( aggregating == 1 )); then
+  PROXY_HTTP="http://127.0.0.1:17421"
+fi
+NO_PROXY_VAL="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,.local"
 
 # Parse sudo flags so `sudo -v`, `sudo -k`, etc. pass through untouched.
 sudo_opts=()
@@ -136,14 +151,12 @@ if [[ $cmd_base == "pacman" ]]; then
     fi
 
     /usr/bin/sudo "${sudo_opts[@]}" /usr/bin/env \
-      HTTP_PROXY="http://127.0.0.1:17421" \
-      HTTPS_PROXY="http://127.0.0.1:17421" \
-      ALL_PROXY="socks5h://127.0.0.1:17422" \
-      http_proxy="http://127.0.0.1:17421" \
-      https_proxy="http://127.0.0.1:17421" \
-      all_proxy="socks5h://127.0.0.1:17422" \
-      NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
-      no_proxy="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
+      HTTP_PROXY="$PROXY_HTTP" \
+      HTTPS_PROXY="$PROXY_HTTP" \
+      http_proxy="$PROXY_HTTP" \
+      https_proxy="$PROXY_HTTP" \
+      NO_PROXY="$NO_PROXY_VAL" \
+      no_proxy="$NO_PROXY_VAL" \
       "${patched_args[@]}"
     rc=$?
     rm -f "$tmpconf"
@@ -154,14 +167,12 @@ fi
 case "$cmd_base" in
   pacman | flatpak | curl | wget | aria2c | git | pip | pip3 | uv | npm | pnpm | yarn | cargo | go | rustup | docker | podman | yt-dlp | reflector | fwupdmgr)
     exec /usr/bin/sudo "${sudo_opts[@]}" /usr/bin/env \
-      HTTP_PROXY="http://127.0.0.1:17421" \
-      HTTPS_PROXY="http://127.0.0.1:17421" \
-      ALL_PROXY="socks5h://127.0.0.1:17422" \
-      http_proxy="http://127.0.0.1:17421" \
-      https_proxy="http://127.0.0.1:17421" \
-      all_proxy="socks5h://127.0.0.1:17422" \
-      NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
-      no_proxy="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,.local" \
+      HTTP_PROXY="$PROXY_HTTP" \
+      HTTPS_PROXY="$PROXY_HTTP" \
+      http_proxy="$PROXY_HTTP" \
+      https_proxy="$PROXY_HTTP" \
+      NO_PROXY="$NO_PROXY_VAL" \
+      no_proxy="$NO_PROXY_VAL" \
       "${cmd_args[@]}"
     ;;
 esac
